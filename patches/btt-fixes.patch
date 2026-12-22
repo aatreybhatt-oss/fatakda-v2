@@ -1,0 +1,31 @@
+diff --git a/src/BTT.c b/src/BTT.c
+index 17f2aba..edc2c39 100755
+--- a/src/BTT.c
++++ b/src/BTT.c
+@@ -259,6 +259,8 @@ void      btt_clear(BTT* self)
+   self->num_oss_frames_processed    = 0;
+   self->oss_index                   = 0;
+   self->count_in_count              = 0;
++  self->last_count_in_time          = 0;
++  self->metronome_clock             = 0;
+   online_average_init (self->count_in_average);
+   memset(self->oss, 0, self->oss_length * sizeof(*self->oss));
+   btt_init_tempo(self, 0);
+@@ -273,6 +275,8 @@ void      btt_init_tempo(BTT* self, double bpm /*0 to clear tempo*/)
+   
+   self->beat_period_oss_samples = 0;
+   self->cbss_index              = 0;
++  self->predicted_beat_index    = 0;
++  self->ignore_beats_until      = 0;
+   
+   if(bpm > 0)
+     {
+@@ -656,7 +660,7 @@ void btt_beat_tracking               (BTT* self)
+     {
+       if(self->num_oss_frames_processed >= self->ignore_beats_until)
+         {
+-          self->ignore_beats_until = (int)(self->num_oss_frames_processed + (self->beat_period_oss_samples * self->ignore_spurious_beats_duration));
++          self->ignore_beats_until = self->num_oss_frames_processed + (unsigned long long)(self->beat_period_oss_samples * self->ignore_spurious_beats_duration);
+           if(self->beat_callback != NULL)
+             {
+               unsigned long long t = self->num_audio_samples_processed;

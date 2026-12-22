@@ -1,0 +1,26 @@
+# Build outputs
+build/
+bin/
+out/
+*.o
+*.d
+*.obj
+*.exe
+*.pdb
+
+# macOS / editor noise
+.DS_Store
+imgui.ini
+.vscode/
+.vs/
+
+# Platform-specific compiled projectM artifacts (rebuild from vendor/projectm-src on target OS)
+vendor/projectm-build/
+vendor/projectm-install/
+
+# Windows vcpkg / CMake user files
+vcpkg_installed/
+CMakeUserPresets.json
+
+# Large MilkDrop preset & texture pack (810 MB; copy separately to Windows)
+Milkdrop2/
