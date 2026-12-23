@@ -26,8 +26,9 @@ class MilkBeatCycleScheduler {
 public:
     static float eighthNoteSeconds(float syncedBpm, bool doubleTimeFallback = false) {
         const float effectiveBpm = ResolveModulationBpm(syncedBpm, doubleTimeFallback);
-        const float sec = 30.0f / effectiveBpm; // 1 beat = 60 / BPM; 1/8th note = 0.5 beat
-        return std::clamp(sec, 0.04f, 2.0f);
+        const float beatSec = 60.0f / effectiveBpm;
+        const float sec = 0.5f * beatSec; // 1/8th note = half a beat
+        return std::clamp(sec, 0.02f, std::min(2.0f, 0.55f * beatSec));
     }
 
     void reset() {
@@ -146,7 +147,7 @@ struct MilkdropParams {
     bool  tintTwoTonr     = false; // Optional vz.2tonr tint on MilkDrop output
     bool  shuffle         = true;
     bool  hardCut         = false; // false: Soft Cut, true: Hard Cut
-    int   autoCycleMode   = 2;     // 0: Manual, 1: 4b, 2: 8b, 3: 16b, 4: 32b, 5: 64b
+    int   autoCycleMode   = 2;     // 0: Manual, 1: 1 Bar, 2: 2 Bars, 3: 4 Bars, 4: 8 Bars, 5: 16 Bars
     float beatSensitivity = 1.0f;  // 0.1 .. 2.0
     float softCutDuration = 0.25f; // Legacy field retained for .preset compatibility; runtime uses tempo-linked 1/8th note
 };
@@ -178,7 +179,8 @@ public:
                 int masterBeatCount,
                 float syncedBpm,
                 bool doubleTimeFallback,
-                const MilkdropParams& params);
+                const MilkdropParams& params,
+                int beatsPerBar = 4);
     void resetCycleCounters() { m_cycleScheduler.reset(); }
 
     // Renders the active projectM preset into m_milkFbo (aspect-preserved, capped to 1920x1080).
@@ -217,13 +219,14 @@ public:
     int currentIndex() const { return m_currentIndex; }
     bool hasFolder() const { return !m_folderPath.empty(); }
 
-    static int autoCycleBeatsForMode(int mode) {
+    static int autoCycleBeatsForMode(int mode, int beatsPerBar = 4) {
+        const int bpb = std::max(1, beatsPerBar);
         switch (mode) {
-            case 1: return 4;
-            case 2: return 8;
-            case 3: return 16;
-            case 4: return 32;
-            case 5: return 64;
+            case 1: return 1 * bpb;
+            case 2: return 2 * bpb;
+            case 3: return 4 * bpb;
+            case 4: return 8 * bpb;
+            case 5: return 16 * bpb;
             default: return 0; // Manual
         }
     }

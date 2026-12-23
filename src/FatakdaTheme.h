@@ -281,7 +281,14 @@ inline void DrawTransientBadge(float intensity,
     }
 }
 
-inline void DrawBeatIndicatorBox(float intensity, float bpm, bool isDoubleTime, bool isHalved, float width, float height) {
+inline void DrawBeatIndicatorBox(float intensity,
+                                 float bpm,
+                                 bool isDoubleTime,
+                                 bool isHalved,
+                                 float width,
+                                 float height,
+                                 const char* subLabel = nullptr,
+                                 const char* customTooltip = nullptr) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImVec2 p = ImGui::GetCursorScreenPos();
     const float c = std::clamp(intensity, 0.0f, 1.0f);
@@ -296,16 +303,39 @@ inline void DrawBeatIndicatorBox(float intensity, float bpm, bool isDoubleTime, 
 
     char label[48];
     if (bpm > 0.0f) {
-        std::snprintf(label, sizeof(label), "Beat %.0f", bpm);
+        if (subLabel && subLabel[0] != '\0') {
+            std::snprintf(label, sizeof(label), "%.1f BPM", bpm);
+        } else {
+            std::snprintf(label, sizeof(label), "Beat %.0f", bpm);
+        }
     } else {
         std::snprintf(label, sizeof(label), "Beat");
     }
-    ImVec2 tSz = ImGui::CalcTextSize(label);
-    dl->AddText(ImVec2(p.x + (width - tSz.x) * 0.5f, p.y + (height - tSz.y) * 0.5f), kColWhiteU32, label);
+
+    if (subLabel && subLabel[0] != '\0') {
+        ImVec2 tSz = ImGui::CalcTextSize(label);
+        ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.80f);
+        ImVec2 sSz = ImGui::CalcTextSize(subLabel);
+        const float totalH = tSz.y + sSz.y + 1.0f;
+        const float topY = p.y + (height - totalH) * 0.5f;
+        ImGui::PopFont();
+
+        dl->AddText(ImVec2(p.x + (width - tSz.x) * 0.5f, topY), kColWhiteU32, label);
+        ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.80f);
+        dl->AddText(ImVec2(p.x + (width - sSz.x) * 0.5f, topY + tSz.y + 1.0f),
+                    IM_COL32(235, 255, 250, 225),
+                    subLabel);
+        ImGui::PopFont();
+    } else {
+        ImVec2 tSz = ImGui::CalcTextSize(label);
+        dl->AddText(ImVec2(p.x + (width - tSz.x) * 0.5f, p.y + (height - tSz.y) * 0.5f), kColWhiteU32, label);
+    }
 
     ImGui::Dummy(ImVec2(width, height));
     if (ImGui::IsItemHovered()) {
-        if (bpm > 0.0f) {
+        if (customTooltip && customTooltip[0] != '\0') {
+            ImGui::SetTooltip("%s", customTooltip);
+        } else if (bpm > 0.0f) {
             ImGui::SetTooltip("Tempo: %.1f BPM%s",
                               bpm,
                               isDoubleTime ? " (2x Double-Time)" : (isHalved ? " (Halved)" : ""));

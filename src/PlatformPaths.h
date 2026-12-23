@@ -31,4 +31,17 @@ inline std::string appSupportSubpath(const char* relativeLeaf, const char* fallb
     return fallbackRelative;
 }
 
+inline std::filesystem::path defaultRecordingsDir() {
+#ifdef _WIN32
+    if (const char* profile = std::getenv("USERPROFILE"); profile && profile[0] != '\0') {
+        return std::filesystem::path(profile) / "Videos" / "Fatakda v2";
+    }
+#else
+    if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
+        return std::filesystem::path(home) / "Movies" / "Fatakda v2";
+    }
+#endif
+    return std::filesystem::path("recordings");
+}
+
 } // namespace PlatformPaths

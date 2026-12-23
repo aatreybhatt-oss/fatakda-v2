@@ -180,9 +180,12 @@ public:
                       float& shaderFlash) {
         PresetState s = clamped(rawState);
 
-        // Only tempo range & 2x mode are per-preset; input, LP filter & onset stay independent.
+        // Only tempo range & Auto-mode 2x apply per-preset; tempo source, manual BPM,
+        // time signature, input device, LP filter & onset detection remain global.
         audio.setTempoRange(static_cast<double>(s.minBpm), static_cast<double>(s.maxBpm));
-        audio.setDoubleTimeEnabled(s.doubleTime);
+        if (!audio.isBeatTrackerBypassed()) {
+            audio.setDoubleTimeEnabled(s.doubleTime);
+        }
 
         uiMinBpmVal = s.minBpm;
         uiMaxBpmVal = s.maxBpm;

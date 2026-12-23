@@ -878,18 +878,28 @@ void MediaLayer::resetCycleCounters() {
     m_impl->cycleTimeCounter = 0.0f;
 }
 
-void MediaLayer::update(float dt, bool beatTriggered, uint64_t masterBeatCount, const MediaOverlayParams& params) {
+void MediaLayer::update(float dt,
+                        bool beatTriggered,
+                        uint64_t masterBeatCount,
+                        const MediaOverlayParams& params,
+                        int beatsPerBar,
+                        bool musicalClockActive) {
     if (m_impl->playlist.empty()) return;
 
-    // 1. Playlist auto-cycle synchronized cleanly with the master beat clock
+    // 1. Playlist auto-cycle synchronized cleanly with the master bar/beat clock
     if (m_impl->playlist.size() > 1 && params.autoCycleMode != 0) {
         bool advance = false;
         if (params.autoCycleMode >= 1 && params.autoCycleMode <= 3) {
-            const int beatTarget = (params.autoCycleMode == 1) ? 4 :
-                                   (params.autoCycleMode == 2) ? 8 : 16;
-            m_impl->cycleBeatCounter = (masterBeatCount == 0)
-                ? 0
-                : static_cast<int>(((masterBeatCount - 1) % static_cast<uint64_t>(beatTarget)) + 1);
+            const int bpb = std::max(1, beatsPerBar);
+            const int beatTarget = (params.autoCycleMode == 1) ? bpb :
+                                   (params.autoCycleMode == 2) ? (2 * bpb) : (4 * bpb);
+            if (musicalClockActive) {
+                m_impl->cycleBeatCounter = static_cast<int>((masterBeatCount % static_cast<uint64_t>(beatTarget)) + 1);
+            } else {
+                m_impl->cycleBeatCounter = (masterBeatCount == 0)
+                    ? 0
+                    : static_cast<int>(((masterBeatCount - 1) % static_cast<uint64_t>(beatTarget)) + 1);
+            }
             if (beatTriggered && masterBeatCount > 0 &&
                 (masterBeatCount % static_cast<uint64_t>(beatTarget)) == 0) {
                 advance = true;

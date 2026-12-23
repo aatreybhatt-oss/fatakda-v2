@@ -28,6 +28,7 @@ public:
     static float backingScaleFactor(GLFWwindow* window);
     static std::string resolveFontPath(const char* fileName);
     static std::string pickFolderDialog(const std::string& initialDir = "");
+    static void revealFileInFinder(const std::string& path);
     static bool createWordmarkTexture(const std::string& utf8Text,
                                       const std::string& fontPath,
                                       float pointSize,

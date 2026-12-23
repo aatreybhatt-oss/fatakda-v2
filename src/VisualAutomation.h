@@ -90,7 +90,7 @@ inline float ComputeComplementContrast(const float rgb[3]) {
     return std::sqrt(dr * dr + dg * dg + db * db);
 }
 
-// Per-layer 8-beat basis shape randomizer for vz.bfgener8r synchronized to shared beat clock
+// Per-layer 2-bar basis shape randomizer for vz.bfgener8r synchronized to shared bar/beat clock
 class NoiseLayerRandomizer {
 public:
     bool enabled = false;
@@ -103,9 +103,14 @@ public:
         enabled = enable;
     }
 
-    // Advances on the shared master beat counter; every beatInterval-th beat picks an
+    static int twoBarBeatCount(int beatsPerBar) {
+        return std::max(1, 2 * std::max(1, beatsPerBar));
+    }
+
+    // Advances on the shared master beat counter; every 2 bars (2 * beatsPerBar) picks an
     // independent random basis shape different from the layer's current basis.
-    bool onBeat(uint64_t masterBeatCount, int& basis, int numBases) {
+    bool onBeat(uint64_t masterBeatCount, int& basis, int numBases, int beatsPerBar = 4) {
+        beatInterval = twoBarBeatCount(beatsPerBar);
         if (!enabled || numBases <= 1 || masterBeatCount == 0) {
             return false;
         }
@@ -121,8 +126,12 @@ public:
         return false;
     }
 
-    static int displayStep(uint64_t masterBeatCount, int interval = 8) {
-        if (masterBeatCount == 0 || interval <= 0) return 0;
+    static int displayStep(uint64_t masterBeatCount, int interval = 8, bool musicalClockActive = false) {
+        if (interval <= 0) return 0;
+        if (musicalClockActive) {
+            return static_cast<int>((masterBeatCount % static_cast<uint64_t>(interval)) + 1);
+        }
+        if (masterBeatCount == 0) return 0;
         return static_cast<int>(((masterBeatCount - 1) % static_cast<uint64_t>(interval)) + 1);
     }
 
@@ -134,7 +143,7 @@ private:
 class MoodMachine {
 public:
     bool enabled = false;
-    int morphBeatsChoice = 2; // 0: 1 Beat, 1: 2 Beats, 2: 4 Beats (1 Bar), 3: 8 Beats (2 Bars)
+    int morphBeatsChoice = 2; // 0: 1 Beat, 1: 2 Beats, 2: 1 Bar, 3: 2 Bars
     float currentEffectiveBpm = kDefaultFallbackBpm;
 
     explicit MoodMachine(uint32_t seed = 0x51A7F00Du)
@@ -156,13 +165,14 @@ public:
         return ComputeComplementContrast(rgb) >= 0.95f;
     }
 
-    float getBeatsPerTransition() const {
+    float getBeatsPerTransition(int beatsPerBar = 4) const {
+        const float bpb = static_cast<float>(std::max(1, beatsPerBar));
         switch (morphBeatsChoice) {
             case 0: return 1.0f;
             case 1: return 2.0f;
-            case 2: return 4.0f;
-            case 3: return 8.0f;
-            default: return 4.0f;
+            case 2: return bpb;        // 1 Bar
+            case 3: return 2.0f * bpb; // 2 Bars
+            default: return bpb;
         }
     }
 
@@ -174,11 +184,16 @@ public:
         }
     }
 
-    void update(float dt, float detectedBpm, float outColor1[3], float outColor2[3], bool doubleTimeFallback = false) {
+    void update(float dt,
+                float detectedBpm,
+                float outColor1[3],
+                float outColor2[3],
+                bool doubleTimeFallback = false,
+                int beatsPerBar = 4) {
         if (!enabled) return;
 
         currentEffectiveBpm = ResolveModulationBpm(detectedBpm, doubleTimeFallback);
-        float transitionDuration = (60.0f / currentEffectiveBpm) * getBeatsPerTransition();
+        float transitionDuration = (60.0f / currentEffectiveBpm) * getBeatsPerTransition(beatsPerBar);
         if (transitionDuration < 0.05f) transitionDuration = 0.05f;
 
         m_progress += dt / transitionDuration;

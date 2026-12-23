@@ -55,7 +55,10 @@ void AudioEngine::reinitBTT(double sampleRate) {
 
     btt_set_onset_tracking_callback(m_btt, onOnsetDetected, this);
     btt_set_beat_tracking_callback(m_btt, onBeatDetected, this);
-    btt_set_tracking_mode(m_btt, BTT_ONSET_AND_TEMPO_AND_BEAT_TRACKING);
+    btt_set_tracking_mode(m_btt,
+                          m_beatTrackerBypassed.load(std::memory_order_relaxed)
+                              ? BTT_ONSET_TRACKING
+                              : BTT_ONSET_AND_TEMPO_AND_BEAT_TRACKING);
 
     // Re-apply saved tuning parameters
     btt_set_onset_threshold(m_btt, m_savedOnsetThreshold);
@@ -248,8 +251,10 @@ void AudioEngine::stopStream() {
     }
     m_peakLevel.store(0.0f, std::memory_order_relaxed);
     m_rmsLevel.store(0.0f, std::memory_order_relaxed);
-    m_pcmWritePos.store(0, std::memory_order_relaxed);
-    m_pcmReadPos.store(0, std::memory_order_relaxed);
+    m_rawPeakLevel.store(0.0f, std::memory_order_relaxed);
+    m_rawRmsLevel.store(0.0f, std::memory_order_relaxed);
+    m_pcmRing.reset();
+    m_recPcmRing.reset();
 }
 
 bool AudioEngine::isRunning() const {
@@ -264,30 +269,23 @@ void AudioEngine::copyWaveform(float* outBuffer, size_t count) {
 }
 
 size_t AudioEngine::consumeRawStereoPcm(float* outInterleavedStereo, size_t maxFrames) {
-    if (!outInterleavedStereo || maxFrames == 0) return 0;
+    return m_pcmRing.consumeStereo(outInterleavedStereo, maxFrames);
+}
 
-    const size_t writePos = m_pcmWritePos.load(std::memory_order_acquire);
-    size_t readPos = m_pcmReadPos.load(std::memory_order_relaxed);
-    if (writePos <= readPos) return 0;
-
-    size_t avail = writePos - readPos;
-    if (avail > maxFrames) {
-        readPos = writePos - maxFrames;
-        avail = maxFrames;
+void AudioEngine::setRecordingCaptureEnabled(bool enabled) {
+    if (enabled) {
+        m_recPcmRing.drainToLatest();
+        m_recDroppedFrames.store(0, std::memory_order_relaxed);
     }
+    m_recCaptureEnabled.store(enabled, std::memory_order_release);
+}
 
-    constexpr size_t kMask = PCM_RING_FRAMES - 1;
-    const size_t firstIdx = readPos & kMask;
-    const size_t firstPart = std::min(avail, PCM_RING_FRAMES - firstIdx);
-    const size_t secondPart = avail - firstPart;
+void AudioEngine::drainRecordingAudio() {
+    m_recPcmRing.drainToLatest();
+}
 
-    std::copy_n(&m_pcmRingBuffer[firstIdx * 2], firstPart * 2, outInterleavedStereo);
-    if (secondPart > 0) {
-        std::copy_n(&m_pcmRingBuffer[0], secondPart * 2, outInterleavedStereo + firstPart * 2);
-    }
-
-    m_pcmReadPos.store(readPos + avail, std::memory_order_release);
-    return avail;
+size_t AudioEngine::consumeRecordingStereoPcm(float* outInterleavedStereo, size_t maxFrames) {
+    return m_recPcmRing.consumeStereo(outInterleavedStereo, maxFrames);
 }
 
 void AudioEngine::setOnsetThreshold(double numStdDevs) {
@@ -342,6 +340,34 @@ void AudioEngine::getTempoRange(double& minBpm, double& maxBpm) const {
     }
 }
 
+void AudioEngine::setBeatTrackerBypassed(bool bypassed) {
+    const bool prev = m_beatTrackerBypassed.exchange(bypassed, std::memory_order_relaxed);
+    if (prev == bypassed) {
+        return;
+    }
+
+    if (bypassed) {
+        m_beatTriggered.store(false, std::memory_order_relaxed);
+        m_rawBpm.store(0.0f, std::memory_order_relaxed);
+        m_currentBpm.store(0.0f, std::memory_order_relaxed);
+        m_tempoCertainty.store(0.0f, std::memory_order_relaxed);
+        m_beatStateResetPending.store(true, std::memory_order_relaxed);
+    }
+
+    if (isRunning()) {
+        // Defer BTT mode/clear update to the audio thread so it never races with btt_process().
+        m_bttModeUpdatePending.store(true, std::memory_order_release);
+    } else if (m_btt) {
+        m_bttModeUpdatePending.store(false, std::memory_order_relaxed);
+        if (!bypassed) {
+            btt_clear(m_btt);
+        }
+        btt_set_tracking_mode(m_btt,
+                              bypassed ? BTT_ONSET_TRACKING
+                                       : BTT_ONSET_AND_TEMPO_AND_BEAT_TRACKING);
+    }
+}
+
 void AudioEngine::resetBeatTracker() {
     m_beatTriggered.store(false, std::memory_order_relaxed);
     m_beatCount.store(0, std::memory_order_relaxed);
@@ -368,6 +394,9 @@ void AudioEngine::onOnsetDetected(void* self, unsigned long long sample_time) {
 void AudioEngine::onBeatDetected(void* self, unsigned long long sample_time) {
     (void)sample_time;
     auto* engine = static_cast<AudioEngine*>(self);
+    if (engine->m_beatTrackerBypassed.load(std::memory_order_relaxed)) {
+        return;
+    }
     double rawBpm = engine->m_btt ? btt_get_tempo_bpm(engine->m_btt) : 0.0;
     int autoDiv = 1;
     while (rawBpm > 0.0 && (rawBpm / static_cast<double>(autoDiv)) > static_cast<double>(kMaxSyncedBpm)) {
@@ -413,24 +442,28 @@ int AudioEngine::paAudioCallback(const void* inputBuffer, void* outputBuffer,
 void AudioEngine::processAudioBlock(const float* input, unsigned long frames, int channels) {
     if (frames == 0 || channels <= 0) return;
 
-    // Push raw, unfiltered full-spectrum stereo PCM into SPSC ring buffer for ProjectM FFT
+    // Push raw, unfiltered full-spectrum stereo PCM into SPSC ring buffers (ProjectM FFT + Recording)
+    m_pcmRing.pushInterleavedInput(input, static_cast<size_t>(frames), channels);
+    if (m_recCaptureEnabled.load(std::memory_order_acquire)) {
+        const size_t written = m_recPcmRing.pushInterleavedInput(input, static_cast<size_t>(frames), channels);
+        if (written < static_cast<size_t>(frames)) {
+            m_recDroppedFrames.fetch_add(static_cast<uint64_t>(frames - written), std::memory_order_relaxed);
+        }
+    }
+
+    // Track pre-filter full-spectrum level metrics for the Record tab audio meter
     {
-        const size_t readPos = m_pcmReadPos.load(std::memory_order_acquire);
-        const size_t writePos = m_pcmWritePos.load(std::memory_order_relaxed);
-        const size_t avail = (writePos >= readPos) ? (writePos - readPos) : 0;
-        const size_t freeFrames = (avail < PCM_RING_FRAMES) ? (PCM_RING_FRAMES - avail) : 0;
-        const size_t toWrite = std::min(static_cast<size_t>(frames), freeFrames);
-        constexpr size_t kMask = PCM_RING_FRAMES - 1;
-        for (size_t i = 0; i < toWrite; ++i) {
-            const size_t dst = ((writePos + i) & kMask) * 2;
-            const float left = input[i * static_cast<size_t>(channels)];
-            const float right = (channels >= 2) ? input[i * static_cast<size_t>(channels) + 1] : left;
-            m_pcmRingBuffer[dst] = left;
-            m_pcmRingBuffer[dst + 1] = right;
+        float rawPeak = 0.0f;
+        float rawSumSq = 0.0f;
+        const unsigned long totalSamples = frames * static_cast<unsigned long>(channels);
+        for (unsigned long i = 0; i < totalSamples; ++i) {
+            const float s = input[i];
+            const float a = std::fabs(s);
+            if (a > rawPeak) rawPeak = a;
+            rawSumSq += s * s;
         }
-        if (toWrite > 0) {
-            m_pcmWritePos.store(writePos + toWrite, std::memory_order_release);
-        }
+        m_rawPeakLevel.store(rawPeak, std::memory_order_relaxed);
+        m_rawRmsLevel.store(std::sqrt(rawSumSq / static_cast<float>(totalSamples)), std::memory_order_relaxed);
     }
 
     static thread_local std::vector<float> monoBuffer;
@@ -491,6 +524,19 @@ void AudioEngine::processAudioBlock(const float* input, unsigned long frames, in
         }
     }
 
+    // Update BTT tracking mode (onset-only when bypassed vs full beat+tempo tracking)
+    if (m_bttModeUpdatePending.exchange(false, std::memory_order_acquire)) {
+        if (m_btt) {
+            const bool bypassed = m_beatTrackerBypassed.load(std::memory_order_relaxed);
+            if (!bypassed) {
+                btt_clear(m_btt);
+            }
+            btt_set_tracking_mode(m_btt,
+                                  bypassed ? BTT_ONSET_TRACKING
+                                           : BTT_ONSET_AND_TEMPO_AND_BEAT_TRACKING);
+        }
+    }
+
     // Clear BTT and sub-beat timing state on audio thread when beat tracker resets
     if (m_bttResetPending.exchange(false, std::memory_order_acquire)) {
         if (m_btt) {
@@ -508,30 +554,33 @@ void AudioEngine::processAudioBlock(const float* input, unsigned long frames, in
         m_midBeatPending = false;
     }
 
-    // Process through BTT beat and onset tracker
+    // Process through BTT beat and onset tracker (in BTT_ONSET_TRACKING when bypassed,
+    // BTT only detects onsets and skips tempo/beat tracking).
     if (m_btt) {
         btt_process(m_btt, monoBuffer.data(), static_cast<int>(frames));
 
-        float rawBpm = static_cast<float>(btt_get_tempo_bpm(m_btt));
-        bool doubleTime = m_doubleTime.load(std::memory_order_relaxed);
-        float syncedBpm = ApplySyncedBpmConstraints(rawBpm, doubleTime);
-        double certainty = btt_get_tempo_certainty(m_btt);
+        if (!m_beatTrackerBypassed.load(std::memory_order_relaxed)) {
+            float rawBpm = static_cast<float>(btt_get_tempo_bpm(m_btt));
+            bool doubleTime = m_doubleTime.load(std::memory_order_relaxed);
+            float syncedBpm = ApplySyncedBpmConstraints(rawBpm, doubleTime);
+            double certainty = btt_get_tempo_certainty(m_btt);
 
-        if (m_midBeatPending && rawBpm > 0.0f && rawBpm <= kMaxSyncedBpm) {
-            unsigned long long halfPeriodSamples =
-                static_cast<unsigned long long>((30.0 / static_cast<double>(rawBpm)) * m_sampleRate);
-            m_samplesSinceBeat += frames;
-            if (m_samplesSinceBeat >= halfPeriodSamples) {
-                m_midBeatPending = false;
-                if (doubleTime) {
-                    m_beatTriggered.store(true, std::memory_order_relaxed);
-                    m_beatCount.fetch_add(1, std::memory_order_relaxed);
+            if (m_midBeatPending && rawBpm > 0.0f && rawBpm <= kMaxSyncedBpm) {
+                unsigned long long halfPeriodSamples =
+                    static_cast<unsigned long long>((30.0 / static_cast<double>(rawBpm)) * m_sampleRate);
+                m_samplesSinceBeat += frames;
+                if (m_samplesSinceBeat >= halfPeriodSamples) {
+                    m_midBeatPending = false;
+                    if (doubleTime) {
+                        m_beatTriggered.store(true, std::memory_order_relaxed);
+                        m_beatCount.fetch_add(1, std::memory_order_relaxed);
+                    }
                 }
             }
-        }
 
-        m_rawBpm.store(rawBpm, std::memory_order_relaxed);
-        m_currentBpm.store(syncedBpm, std::memory_order_relaxed);
-        m_tempoCertainty.store(static_cast<float>(certainty), std::memory_order_relaxed);
+            m_rawBpm.store(rawBpm, std::memory_order_relaxed);
+            m_currentBpm.store(syncedBpm, std::memory_order_relaxed);
+            m_tempoCertainty.store(static_cast<float>(certainty), std::memory_order_relaxed);
+        }
     }
 }

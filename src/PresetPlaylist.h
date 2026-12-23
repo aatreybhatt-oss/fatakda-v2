@@ -14,14 +14,24 @@
 #include "PlatformPaths.h"
 #include "PresetManager.h"
 
+enum class PlaylistTimingMode : int {
+    Seconds = 0,
+    BarsBeats = 1
+};
+
 struct PresetPlaylistCue {
     std::string presetName;
     float durationSeconds = 30.0f;
+    int durationBars = 4;
+    int durationBeats = 0;
 };
 
 struct PresetPlaylistState {
     std::vector<PresetPlaylistCue> items;
     float defaultIntervalSeconds = 30.0f;
+    int defaultIntervalBars = 4;
+    int defaultIntervalBeats = 0;
+    PlaylistTimingMode timingMode = PlaylistTimingMode::Seconds;
     bool shuffle = false;
     bool loop = true;
 };
@@ -59,6 +69,11 @@ public:
     int activeItemIndex() const { return m_activeIndex; }
     bool isAutoCycleEnabled() const { return m_autoCycleEnabled; }
     double elapsedSeconds() const { return m_elapsedSeconds; }
+    double elapsedBeats() const { return m_elapsedBeats; }
+    PlaylistTimingMode timingMode() const { return m_state.timingMode; }
+    bool isMusicalTimingActive(bool musicalClockAvailable) const {
+        return musicalClockAvailable && m_state.timingMode == PlaylistTimingMode::BarsBeats;
+    }
 
     double activeDurationSeconds() const {
         if (m_activeIndex >= 0 && m_activeIndex < static_cast<int>(m_state.items.size())) {
@@ -67,8 +82,32 @@ public:
         return static_cast<double>(m_state.defaultIntervalSeconds);
     }
 
+    int activeDurationTotalBeats(int beatsPerBar) const {
+        if (m_activeIndex >= 0 && m_activeIndex < static_cast<int>(m_state.items.size())) {
+            const auto& cue = m_state.items[static_cast<size_t>(m_activeIndex)];
+            return toTotalBeats(cue.durationBars, cue.durationBeats, beatsPerBar);
+        }
+        return toTotalBeats(m_state.defaultIntervalBars, m_state.defaultIntervalBeats, beatsPerBar);
+    }
+
+    void activeDurationBarsBeats(int beatsPerBar, int& outBars, int& outBeats) const {
+        if (m_activeIndex >= 0 && m_activeIndex < static_cast<int>(m_state.items.size())) {
+            const auto& cue = m_state.items[static_cast<size_t>(m_activeIndex)];
+            outBars = cue.durationBars;
+            outBeats = cue.durationBeats;
+        } else {
+            outBars = m_state.defaultIntervalBars;
+            outBeats = m_state.defaultIntervalBeats;
+        }
+        normalizeBarsBeats(outBars, outBeats, beatsPerBar);
+    }
+
     double remainingSeconds() const {
         return std::max(0.0, activeDurationSeconds() - m_elapsedSeconds);
+    }
+
+    double remainingBeats(int beatsPerBar) const {
+        return std::max(0.0, static_cast<double>(activeDurationTotalBeats(beatsPerBar)) - m_elapsedBeats);
     }
 
     double totalDurationSeconds() const {
@@ -79,10 +118,121 @@ public:
         return total;
     }
 
-    float progressNormalized() const {
+    int totalDurationBeats(int beatsPerBar) const {
+        int total = 0;
+        for (const auto& cue : m_state.items) {
+            total += toTotalBeats(cue.durationBars, cue.durationBeats, beatsPerBar);
+        }
+        return total;
+    }
+
+    float progressNormalized(bool useMusical = false, int beatsPerBar = 4) const {
+        if (useMusical) {
+            double dur = static_cast<double>(activeDurationTotalBeats(beatsPerBar));
+            if (dur <= 0.0) return 0.0f;
+            return std::clamp(static_cast<float>(m_elapsedBeats / dur), 0.0f, 1.0f);
+        }
         double dur = activeDurationSeconds();
         if (dur <= 0.0) return 0.0f;
         return std::clamp(static_cast<float>(m_elapsedSeconds / dur), 0.0f, 1.0f);
+    }
+
+    static void normalizeBarsBeats(int& bars, int& beats, int beatsPerBar) {
+        const int bpb = std::clamp(beatsPerBar, 1, 16);
+        bars = std::max(0, bars);
+        beats = std::max(0, beats);
+        if (beats >= bpb) {
+            bars += beats / bpb;
+            beats %= bpb;
+        }
+        if (bars > 999) {
+            bars = 999;
+            beats = 0;
+        }
+        if (bars == 0 && beats == 0) {
+            if (bpb > 1) {
+                beats = 1;
+            } else {
+                bars = 1;
+            }
+        }
+    }
+
+    static int toTotalBeats(int bars, int beats, int beatsPerBar) {
+        const int bpb = std::clamp(beatsPerBar, 1, 16);
+        int b = bars;
+        int bt = std::clamp(beats, 0, std::max(0, bpb - 1));
+        normalizeBarsBeats(b, bt, bpb);
+        return std::max(1, b * bpb + bt);
+    }
+
+    static std::string formatBarsBeats(int bars, int beats, int beatsPerBar = 4) {
+        normalizeBarsBeats(bars, beats, beatsPerBar);
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%d.%d", bars, beats);
+        return std::string(buf);
+    }
+
+    static std::string formatCountdownBarsBeats(double remainingBeatsVal, int beatsPerBar) {
+        const int bpb = std::clamp(beatsPerBar, 1, 16);
+        if (!std::isfinite(remainingBeatsVal) || remainingBeatsVal <= 0.0) {
+            return "0.0";
+        }
+        const long long total = std::max(0LL, static_cast<long long>(std::ceil(std::max(0.0, remainingBeatsVal - 0.001))));
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%lld.%lld", total / bpb, total % bpb);
+        return std::string(buf);
+    }
+
+    static bool parseBarsBeats(const std::string& raw, int beatsPerBar, int& outBars, int& outBeats) {
+        auto isSpace = [](char c) {
+            return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+        };
+        auto trim = [&](std::string s) {
+            while (!s.empty() && isSpace(s.front())) s.erase(s.begin());
+            while (!s.empty() && isSpace(s.back())) s.pop_back();
+            return s;
+        };
+        auto parseUInt = [](const std::string& s, int& val) -> bool {
+            if (s.empty()) return false;
+            long long acc = 0;
+            for (char c : s) {
+                if (c < '0' || c > '9') return false;
+                acc = acc * 10 + (c - '0');
+                if (acc > 9999) acc = 9999;
+            }
+            val = static_cast<int>(acc);
+            return true;
+        };
+
+        std::string trimmed = trim(raw);
+        if (trimmed.empty()) return false;
+
+        size_t sep = trimmed.find('.');
+        if (sep == std::string::npos) {
+            sep = trimmed.find(':');
+        }
+
+        int bars = 0;
+        int beats = 0;
+        if (sep == std::string::npos) {
+            if (!parseUInt(trimmed, bars)) return false;
+        } else {
+            if (trimmed.find('.', sep + 1) != std::string::npos ||
+                trimmed.find(':', sep + 1) != std::string::npos) {
+                return false;
+            }
+            std::string left = trim(trimmed.substr(0, sep));
+            std::string right = trim(trimmed.substr(sep + 1));
+            if (left.empty() && right.empty()) return false;
+            if (!left.empty() && !parseUInt(left, bars)) return false;
+            if (!right.empty() && !parseUInt(right, beats)) return false;
+        }
+
+        normalizeBarsBeats(bars, beats, beatsPerBar);
+        outBars = bars;
+        outBeats = beats;
+        return true;
     }
 
     static std::string formatDurationMMSS(double sec, bool clampCueRange = false) {
@@ -285,7 +435,7 @@ public:
         std::string clean = stripNewlines(presetName);
         if (clean.empty()) return;
         float dur = (durationSeconds > 0.0f) ? clampInterval(durationSeconds) : m_state.defaultIntervalSeconds;
-        m_state.items.push_back({std::move(clean), dur});
+        m_state.items.push_back({std::move(clean), dur, m_state.defaultIntervalBars, m_state.defaultIntervalBeats});
         persistActive();
     }
 
@@ -294,7 +444,10 @@ public:
         for (const auto& entry : presets) {
             std::string clean = stripNewlines(entry.name);
             if (!clean.empty()) {
-                m_state.items.push_back({std::move(clean), m_state.defaultIntervalSeconds});
+                m_state.items.push_back({std::move(clean),
+                                         m_state.defaultIntervalSeconds,
+                                         m_state.defaultIntervalBars,
+                                         m_state.defaultIntervalBeats});
             }
         }
         persistActive();
@@ -308,12 +461,14 @@ public:
         if (m_activeIndex == index) {
             m_activeIndex = -1;
             m_elapsedSeconds = 0.0;
+            m_elapsedBeats = 0.0;
         } else if (m_activeIndex > index) {
             --m_activeIndex;
         }
         if (m_state.items.empty()) {
             m_autoCycleEnabled = false;
             m_elapsedSeconds = 0.0;
+            m_elapsedBeats = 0.0;
         }
         persistActive();
         return true;
@@ -358,6 +513,18 @@ public:
         }
     }
 
+    void setItemBarsBeats(int index, int bars, int beats, int beatsPerBar, bool persist = true) {
+        if (index < 0 || index >= static_cast<int>(m_state.items.size())) {
+            return;
+        }
+        normalizeBarsBeats(bars, beats, beatsPerBar);
+        m_state.items[static_cast<size_t>(index)].durationBars = bars;
+        m_state.items[static_cast<size_t>(index)].durationBeats = beats;
+        if (persist) {
+            persistActive();
+        }
+    }
+
     void setDefaultIntervalSeconds(float sec, bool persist = true) {
         m_state.defaultIntervalSeconds = clampInterval(sec);
         if (persist) {
@@ -365,9 +532,38 @@ public:
         }
     }
 
-    void applyDefaultDurationToAll() {
-        for (auto& cue : m_state.items) {
-            cue.durationSeconds = m_state.defaultIntervalSeconds;
+    void setDefaultIntervalBarsBeats(int bars, int beats, int beatsPerBar, bool persist = true) {
+        normalizeBarsBeats(bars, beats, beatsPerBar);
+        m_state.defaultIntervalBars = bars;
+        m_state.defaultIntervalBeats = beats;
+        if (persist) {
+            persistActive();
+        }
+    }
+
+    void setTimingMode(PlaylistTimingMode mode, bool persist = true) {
+        if (m_state.timingMode == mode) return;
+        m_state.timingMode = mode;
+        m_elapsedSeconds = 0.0;
+        m_elapsedBeats = 0.0;
+        if (persist) {
+            persistActive();
+        }
+    }
+
+    void applyDefaultDurationToAll(bool musicalMode = false, int beatsPerBar = 4) {
+        if (musicalMode) {
+            int bars = m_state.defaultIntervalBars;
+            int beats = m_state.defaultIntervalBeats;
+            normalizeBarsBeats(bars, beats, beatsPerBar);
+            for (auto& cue : m_state.items) {
+                cue.durationBars = bars;
+                cue.durationBeats = beats;
+            }
+        } else {
+            for (auto& cue : m_state.items) {
+                cue.durationSeconds = m_state.defaultIntervalSeconds;
+            }
         }
         persistActive();
     }
@@ -425,6 +621,7 @@ public:
     void clearActiveCue() {
         m_activeIndex = -1;
         m_elapsedSeconds = 0.0;
+        m_elapsedBeats = 0.0;
     }
 
     bool activateItem(int index, const PresetManager& pm, std::string& outPresetName) {
@@ -434,6 +631,7 @@ public:
         }
         m_activeIndex = index;
         m_elapsedSeconds = 0.0;
+        m_elapsedBeats = 0.0;
         outPresetName = m_state.items[static_cast<size_t>(index)].presetName;
         return true;
     }
@@ -449,17 +647,20 @@ public:
         if (!enabled) {
             m_autoCycleEnabled = false;
             m_elapsedSeconds = 0.0;
+            m_elapsedBeats = 0.0;
             return;
         }
 
         if (valid.empty()) {
             m_autoCycleEnabled = false;
             m_elapsedSeconds = 0.0;
+            m_elapsedBeats = 0.0;
             return;
         }
 
         m_autoCycleEnabled = true;
         m_elapsedSeconds = 0.0;
+        m_elapsedBeats = 0.0;
 
         if (!isItemValid(m_activeIndex, pm)) {
             int chosen = valid.front();
@@ -480,6 +681,7 @@ public:
         }
         m_activeIndex = nextIdx;
         m_elapsedSeconds = 0.0;
+        m_elapsedBeats = 0.0;
         outPresetName = m_state.items[static_cast<size_t>(nextIdx)].presetName;
         return true;
     }
@@ -492,11 +694,15 @@ public:
         }
         m_activeIndex = prevIdx;
         m_elapsedSeconds = 0.0;
+        m_elapsedBeats = 0.0;
         outPresetName = m_state.items[static_cast<size_t>(prevIdx)].presetName;
         return true;
     }
 
     bool updateAutoCycle(double deltaSeconds,
+                         double deltaBeats,
+                         bool musicalClockActive,
+                         int beatsPerBar,
                          const PresetManager& pm,
                          std::string& outPresetName,
                          bool& outStoppedAtEnd,
@@ -509,11 +715,24 @@ public:
             return false;
         }
 
-        if (deltaSeconds > 0.0) {
-            m_elapsedSeconds += deltaSeconds;
-        }
-        if (m_elapsedSeconds < activeDurationSeconds()) {
-            return false;
+        const bool useMusical = isMusicalTimingActive(musicalClockActive);
+        double carryBeats = 0.0;
+        if (useMusical) {
+            if (deltaBeats > 0.0) {
+                m_elapsedBeats += deltaBeats;
+            }
+            const double targetBeats = static_cast<double>(activeDurationTotalBeats(beatsPerBar));
+            if (m_elapsedBeats + 1e-4 < targetBeats) {
+                return false;
+            }
+            carryBeats = std::clamp(m_elapsedBeats - targetBeats, 0.0, 0.99);
+        } else {
+            if (deltaSeconds > 0.0) {
+                m_elapsedSeconds += deltaSeconds;
+            }
+            if (m_elapsedSeconds < activeDurationSeconds()) {
+                return false;
+            }
         }
 
         std::vector<int> valid = collectValidIndices(pm);
@@ -521,6 +740,7 @@ public:
             m_autoCycleEnabled = false;
             m_activeIndex = -1;
             m_elapsedSeconds = 0.0;
+            m_elapsedBeats = 0.0;
             outNoValidPresets = true;
             return false;
         }
@@ -528,8 +748,10 @@ public:
         // Single valid item playing: either stop at end (!loop) or continue the timer without reloading the same state.
         if (valid.size() == 1 && m_activeIndex == valid.front()) {
             m_elapsedSeconds = 0.0;
+            m_elapsedBeats = useMusical ? carryBeats : 0.0;
             if (!m_state.loop) {
                 m_autoCycleEnabled = false;
+                m_elapsedBeats = 0.0;
                 outStoppedAtEnd = true;
             }
             return false;
@@ -539,12 +761,14 @@ public:
         if (nextIdx < 0) {
             m_autoCycleEnabled = false;
             m_elapsedSeconds = 0.0;
+            m_elapsedBeats = 0.0;
             outStoppedAtEnd = true;
             return false;
         }
 
         m_activeIndex = nextIdx;
         m_elapsedSeconds = 0.0;
+        m_elapsedBeats = useMusical ? carryBeats : 0.0;
         outPresetName = m_state.items[static_cast<size_t>(nextIdx)].presetName;
         return true;
     }
@@ -555,9 +779,12 @@ public:
         if (!out.is_open()) {
             return false;
         }
-        out << "# Fatakda v2 Playlist v2\n";
+        out << "# Fatakda v2 Playlist v3\n";
         out << std::setprecision(6);
+        out << "timingMode=" << (s.timingMode == PlaylistTimingMode::BarsBeats ? "bars" : "seconds") << "\n";
         out << "interval=" << s.defaultIntervalSeconds << "\n";
+        out << "defaultBars=" << s.defaultIntervalBars << "\n";
+        out << "defaultBeats=" << s.defaultIntervalBeats << "\n";
         out << "shuffle=" << (s.shuffle ? 1 : 0) << "\n";
         out << "loop=" << (s.loop ? 1 : 0) << "\n";
         for (const auto& cue : s.items) {
@@ -565,6 +792,8 @@ public:
             if (!clean.empty()) {
                 out << "item=" << clean << "\n";
                 out << "duration=" << clampInterval(cue.durationSeconds) << "\n";
+                out << "bars=" << std::clamp(cue.durationBars, 0, 999) << "\n";
+                out << "beats=" << std::clamp(cue.durationBeats, 0, 15) << "\n";
             }
         }
         out.flush();
@@ -587,9 +816,21 @@ public:
             if (eq == std::string::npos) continue;
             std::string key = line.substr(0, eq);
             std::string val = line.substr(eq + 1);
-            if (key == "interval") {
+            if (key == "timingMode") {
+                s.timingMode = (val == "bars" || val == "1")
+                    ? PlaylistTimingMode::BarsBeats
+                    : PlaylistTimingMode::Seconds;
+            } else if (key == "interval") {
                 try {
                     s.defaultIntervalSeconds = clampInterval(std::stof(val));
+                } catch (...) {}
+            } else if (key == "defaultBars") {
+                try {
+                    s.defaultIntervalBars = std::stoi(val);
+                } catch (...) {}
+            } else if (key == "defaultBeats") {
+                try {
+                    s.defaultIntervalBeats = std::stoi(val);
                 } catch (...) {}
             } else if (key == "shuffle") {
                 s.shuffle = (val == "1" || val == "true");
@@ -598,12 +839,27 @@ public:
             } else if (key == "item") {
                 std::string clean = stripNewlines(val);
                 if (!clean.empty()) {
-                    s.items.push_back({std::move(clean), s.defaultIntervalSeconds});
+                    s.items.push_back({std::move(clean),
+                                       s.defaultIntervalSeconds,
+                                       s.defaultIntervalBars,
+                                       s.defaultIntervalBeats});
                 }
             } else if (key == "duration") {
                 if (!s.items.empty()) {
                     try {
                         s.items.back().durationSeconds = clampInterval(std::stof(val));
+                    } catch (...) {}
+                }
+            } else if (key == "bars") {
+                if (!s.items.empty()) {
+                    try {
+                        s.items.back().durationBars = std::stoi(val);
+                    } catch (...) {}
+                }
+            } else if (key == "beats") {
+                if (!s.items.empty()) {
+                    try {
+                        s.items.back().durationBeats = std::stoi(val);
                     } catch (...) {}
                 }
             }
@@ -622,6 +878,7 @@ private:
     int m_activeIndex = -1;
     bool m_autoCycleEnabled = false;
     double m_elapsedSeconds = 0.0;
+    double m_elapsedBeats = 0.0;
     std::mt19937 m_rng;
 
     static float clampInterval(float sec) {
@@ -631,8 +888,10 @@ private:
 
     static PresetPlaylistState clamped(PresetPlaylistState s) {
         s.defaultIntervalSeconds = clampInterval(s.defaultIntervalSeconds);
+        normalizeBarsBeats(s.defaultIntervalBars, s.defaultIntervalBeats, 16);
         for (auto& cue : s.items) {
             cue.durationSeconds = clampInterval(cue.durationSeconds);
+            normalizeBarsBeats(cue.durationBars, cue.durationBeats, 16);
         }
         return s;
     }
@@ -695,6 +954,7 @@ private:
         m_activeIndex = -1;
         m_autoCycleEnabled = false;
         m_elapsedSeconds = 0.0;
+        m_elapsedBeats = 0.0;
     }
 
     std::vector<int> collectValidIndices(const PresetManager& pm) const {

@@ -5,13 +5,17 @@
 
 #include "AudioEngine.h"
 #include "AudioSettings.h"
+#include "LinkSync.h"
+#include "MidiClockInput.h"
 #include "PlatformPaths.h"
+#include "TempoClock.h"
 #include "VisualRenderer.h"
 #include "ModulationEngine.h"
 #include "VisualAutomation.h"
 #include "MediaLayer.h"
 #include "ProjectMLayer.h"
 #include "VideoOutput.h"
+#include "MediaRecorder.h"
 #include "WindowUtils.h"
 #include "ImGuiKnobs.h"
 #include "FatakdaTheme.h"
@@ -95,6 +99,48 @@ static bool DrawDurationInputMMSS(const char* label,
         float parsedSec = 0.0f;
         if (PresetPlaylist::parseTimeMMSS(buf, parsedSec)) {
             inOutSeconds = parsedSec;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool DrawDurationInputBarsBeats(const char* label,
+                                       float width,
+                                       int beatsPerBar,
+                                       int& inOutBars,
+                                       int& inOutBeats,
+                                       bool highlightActive = false) {
+    char buf[24];
+    std::string formatted = PresetPlaylist::formatBarsBeats(inOutBars, inOutBeats, beatsPerBar);
+    std::snprintf(buf, sizeof(buf), "%s", formatted.c_str());
+
+    auto charFilter = [](ImGuiInputTextCallbackData* data) -> int {
+        ImWchar c = data->EventChar;
+        if ((c >= '0' && c <= '9') || c == '.' || c == ':') {
+            return 0;
+        }
+        return 1;
+    };
+
+    ImGui::SetNextItemWidth(width);
+    if (highlightActive) {
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.067f, 0.480f, 0.505f, 1.0f));
+    }
+    ImGuiInputTextFlags flags = ImGuiInputTextFlags_AutoSelectAll |
+                                ImGuiInputTextFlags_EnterReturnsTrue |
+                                ImGuiInputTextFlags_CallbackCharFilter;
+    bool enterPressed = ImGui::InputText(label, buf, sizeof(buf), flags, charFilter);
+    if (highlightActive) {
+        ImGui::PopStyleColor();
+    }
+
+    if (enterPressed || ImGui::IsItemDeactivatedAfterEdit()) {
+        int parsedBars = 0;
+        int parsedBeats = 0;
+        if (PresetPlaylist::parseBarsBeats(buf, beatsPerBar, parsedBars, parsedBeats)) {
+            inOutBars = parsedBars;
+            inOutBeats = parsedBeats;
             return true;
         }
     }
@@ -222,13 +268,17 @@ static void RenderFrameAndSyphon(GLFWwindow* visualWin,
                                  float mediaOpacity,
                                  VideoOutput& videoOutput,
                                  const VideoOutputParams& videoOutParams,
-                                 FatakdaTheme::VisualPreviewCapturer* previewCapturer = nullptr) {
+                                 FatakdaTheme::VisualPreviewCapturer* previewCapturer = nullptr,
+                                 MediaRecorder* mediaRecorder = nullptr,
+                                 double nowTimeSec = 0.0) {
     int vw = 0, vh = 0;
     glfwGetFramebufferSize(visualWin, &vw, &vh);
     if (vw > 0 && vh > 0) {
         lastValidW = vw;
         lastValidH = vh;
     }
+
+    const bool recActive = (mediaRecorder != nullptr && mediaRecorder->isRecording());
 
     if (videoOutParams.enabled) {
         int capW = 0, capH = 0;
@@ -238,16 +288,37 @@ static void RenderFrameAndSyphon(GLFWwindow* visualWin,
             RenderVisualizerScene(capW, capH, visualRenderer, effectiveParams, time1, time2, effectiveFlash,
                                   projectMLayer, milkParams,
                                   mediaLayer, mediaScale, mediaOffsetX, mediaOffsetY, mediaOpacity);
+            GLint drawFbo = 0;
+            glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo);
             if (previewCapturer) {
-                GLint drawFbo = 0;
-                glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo);
                 previewCapturer->captureFromFramebuffer(drawFbo, capW, capH);
+            }
+            if (recActive) {
+                mediaRecorder->captureFromFramebuffer(drawFbo, capW, capH, nowTimeSec);
             }
             videoOutput.endCaptureAndPublish(0, vw, vh, blitToWindow && vw > 0 && vh > 0);
             return;
         }
     } else if (videoOutput.isActive()) {
         videoOutput.stopServer();
+    }
+
+    if (recActive) {
+        int recW = 0, recH = 0;
+        if (mediaRecorder->beginOffscreenRender(recW, recH)) {
+            RenderVisualizerScene(recW, recH, visualRenderer, effectiveParams, time1, time2, effectiveFlash,
+                                  projectMLayer, milkParams,
+                                  mediaLayer, mediaScale, mediaOffsetX, mediaOffsetY, mediaOpacity);
+            if (previewCapturer) {
+                GLint drawFbo = 0;
+                glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo);
+                previewCapturer->captureFromFramebuffer(drawFbo, recW, recH);
+            }
+            mediaRecorder->endOffscreenRenderAndCapture(0, vw, vh,
+                                                        blitToWindow && vw > 0 && vh > 0,
+                                                        nowTimeSec);
+            return;
+        }
     }
 
     if (blitToWindow && vw > 0 && vh > 0) {
@@ -320,16 +391,19 @@ static void SetVisualizerWindowOpen(GLFWwindow* visualWin,
     }
 }
 
-// Per-layer toggle button for 8-beat random pattern basis switching (synced to master beat clock)
+// Per-layer 2-bar random pattern basis switching (synchronized to master bar/beat clock)
 static void DrawNoiseShuffleButton(const char* idTag,
                                    NoiseLayerRandomizer& randomizer,
                                    uint64_t masterBeatCount,
+                                   int beatsPerBar,
+                                   bool musicalClockActive,
                                    float width) {
+    const int intervalBeats = NoiseLayerRandomizer::twoBarBeatCount(beatsPerBar);
     char label[64];
     if (randomizer.enabled) {
-        int step = NoiseLayerRandomizer::displayStep(masterBeatCount, randomizer.beatInterval);
+        int step = NoiseLayerRandomizer::displayStep(masterBeatCount, intervalBeats, musicalClockActive);
         snprintf(label, sizeof(label), "Shuffle (%d/%d)###%s",
-                 step, randomizer.beatInterval, idTag);
+                 step, intervalBeats, idTag);
     } else {
         snprintf(label, sizeof(label), "Shuffle###%s", idTag);
     }
@@ -340,7 +414,7 @@ static void DrawNoiseShuffleButton(const char* idTag,
         randomizer.setEnabled(!randomizer.enabled);
     }
     if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Randomize pattern shape every %d beats", randomizer.beatInterval);
+        ImGui::SetTooltip("Randomize pattern shape every 2 bars (%d beats)", intervalBeats);
     }
 }
 
@@ -354,6 +428,8 @@ static void DrawPatternPanel(const char* idPrefix,
                              ParamModulation& modSpeed,
                              NoiseLayerRandomizer& randomizer,
                              uint64_t masterBeatCount,
+                             int beatsPerBar,
+                             bool musicalClockActive,
                              const char* const* patternBasisNames,
                              float panelW,
                              float panelH) {
@@ -413,7 +489,7 @@ static void DrawPatternPanel(const char* idPrefix,
         if (availW > shuffleBtnW) {
             ImGui::SetCursorPosX(curX + (availW - shuffleBtnW) * 0.5f);
         }
-        DrawNoiseShuffleButton("Shuffle", randomizer, masterBeatCount, shuffleBtnW);
+        DrawNoiseShuffleButton("Shuffle", randomizer, masterBeatCount, beatsPerBar, musicalClockActive, shuffleBtnW);
     }
     FatakdaTheme::EndInsetPanel();
     ImGui::PopID();
@@ -537,6 +613,10 @@ int main(int argc, char** argv) {
     if (!videoOutput.init()) {
         std::cerr << "Failed to initialize VideoOutput" << std::endl;
     }
+    MediaRecorder mediaRecorder;
+    if (!mediaRecorder.init()) {
+        std::cerr << "Failed to initialize MediaRecorder" << std::endl;
+    }
     FatakdaTheme::VisualPreviewCapturer previewCapturer;
     previewCapturer.init();
     int lastValidVisualW = 1920;
@@ -643,6 +723,22 @@ int main(int argc, char** argv) {
         audioEngine.setBufferSize(initialAudio.bufferSize);
     }
 
+    // Initialize Tempo Clock, Ableton Link, and MIDI Clock receiver
+    LinkSync linkSync;
+    linkSync.init(initialAudio.manualBpm);
+
+    MidiClockInput midiClockInput;
+    midiClockInput.init("Fatakda v2 Clock In");
+    auto midiSources = midiClockInput.refreshSources();
+    midiClockInput.selectSourceByName(initialAudio.midiClockSource);
+
+    TempoClock tempoClock;
+    tempoClock.setManualBpm(initialAudio.manualBpm);
+    tempoClock.setTimeSignature(initialAudio.timeSigNum, initialAudio.timeSigDen);
+    tempoClock.setRateChoice(initialAudio.tempoRateChoice, audioEngine);
+    tempoClock.setMode(static_cast<TempoSourceMode>(initialAudio.tempoSource), audioEngine, linkSync);
+    TempoFrameState tempoState;
+
     // UI state variables
     float visualTransientIntensity = 0.0f;
     float visualBeatIntensity = 0.0f;
@@ -673,13 +769,26 @@ int main(int argc, char** argv) {
     MilkdropParams milkParams;
     VideoOutputParams videoOutParams;
     char videoOutNameBuf[128] = "Fatakda v2";
+    RecordingParams recParams;
+    recParams.resolutionMode = initialAudio.recResolutionMode;
+    recParams.fpsMode = initialAudio.recFpsMode;
+    recParams.qualityMode = initialAudio.recQualityMode;
+    recParams.recordAudio = initialAudio.recRecordAudio;
+    recParams.outputDir = initialAudio.recOutputDir;
+    recParams.filePrefix = initialAudio.recFilePrefix.empty() ? "Fatakda" : initialAudio.recFilePrefix;
+    char recPrefixBuf[64] = {};
+    snprintf(recPrefixBuf, sizeof(recPrefixBuf), "%s", recParams.filePrefix.c_str());
+    bool pendingRecStart = false;
+    bool pendingRecStop = false;
+    float smoothedRawRms = 0.0f;
+    float rawPeakHold = 0.0f;
+    float rawPeakHoldTimer = 0.0f;
     std::vector<float> rawStereoPcmBuf(AudioEngine::PCM_RING_FRAMES * 2, 0.0f);
 
     float time1 = 0.0f;
     float time2 = 0.0f;
     float shaderFlash = 0.0f;
     uint64_t acceptedTransientCount = 0;
-    uint64_t masterBeatCount = 0;
 
     bool autoColorEnabled = false;
     uint64_t lastAppliedPaletteGen = 0;
@@ -710,7 +819,7 @@ int main(int argc, char** argv) {
     char playlistNameBuf[96] = "Setlist 1";
     bool openSavePlaylistModal = false;
     bool focusPlaylistNameInput = false;
-    int activeMainTab = 0; // 0 = Controls, 1 = Preset Playlist
+    int activeMainTab = 0; // 0 = Controls, 1 = Preset Playlist, 2 = Record
 
     auto applyPresetByIndex = [&](int presetIdx, double timestamp, const char* statusPrefix) -> bool {
         const auto& presets = presetManager.getPresets();
@@ -780,12 +889,25 @@ int main(int argc, char** argv) {
         if (dt <= 0.0f || dt > 0.1f) dt = 1.0f / 60.0f;
         double playlistDt = (rawDt > 0.0) ? std::min(rawDt, 0.25) : 0.0;
 
-        audioSettingsMgr.flushIfDue(nowTime, audioEngine);
+        audioSettingsMgr.flushIfDue(nowTime, audioEngine, &tempoClock, &midiClockInput, &recParams);
 
         // Fetch live audio metrics
         float currentRms = audioEngine.getRmsLevel();
         float currentPeak = audioEngine.getPeakLevel();
         smoothedRms += (currentRms - smoothedRms) * std::min(1.0f, dt * 20.0f);
+
+        float currentRawRms = audioEngine.getRawRmsLevel();
+        float currentRawPeak = audioEngine.getRawPeakLevel();
+        smoothedRawRms += (currentRawRms - smoothedRawRms) * std::min(1.0f, dt * 20.0f);
+        if (currentRawPeak > rawPeakHold) {
+            rawPeakHold = currentRawPeak;
+            rawPeakHoldTimer = 1.2f;
+        } else {
+            rawPeakHoldTimer -= dt;
+            if (rawPeakHoldTimer <= 0.0f) {
+                rawPeakHold = std::max(0.0f, rawPeakHold - dt * 1.4f);
+            }
+        }
 
         if (currentPeak > peakHold) {
             peakHold = currentPeak;
@@ -805,12 +927,28 @@ int main(int argc, char** argv) {
             projectMLayer.feedAudio(rawStereoPcmBuf.data(), rawStereoFrames);
         }
 
-        // Advance preset playlist auto-cycle timer before visual synthesis & GL updates
+        // Advance master Tempo Clock (Auto BTT, Manual, Ableton Link, or MIDI Clock)
+        tempoState = tempoClock.update(dt, audioEngine, linkSync, midiClockInput);
+        const float currentBpm = tempoState.beatUnitBpm;
+        const bool doubleTime = tempoState.isDoubleTime;
+        const int activeBeatsPerBar = tempoState.beatsPerBar;
+        const uint64_t masterBeatCount = tempoState.masterBeatCount;
+        const bool beatTriggered = tempoState.beatTriggered;
+        const bool useMusicalPlaylist = presetPlaylist.isMusicalTimingActive(tempoState.musicalClockActive);
+
+        // Advance preset playlist auto-cycle timer (MM:SS or Bars.Beats) before visual synthesis & GL updates
         {
             std::string autoPresetName;
             bool stoppedAtEnd = false;
             bool noValidPresets = false;
-            if (presetPlaylist.updateAutoCycle(playlistDt, presetManager, autoPresetName, stoppedAtEnd, noValidPresets)) {
+            if (presetPlaylist.updateAutoCycle(playlistDt,
+                                               tempoState.beatDelta,
+                                               tempoState.musicalClockActive,
+                                               activeBeatsPerBar,
+                                               presetManager,
+                                               autoPresetName,
+                                               stoppedAtEnd,
+                                               noValidPresets)) {
                 applyPresetByName(autoPresetName, nowTime, "Playlist:");
             } else if (stoppedAtEnd) {
                 presetStatusMsg = "Playlist finished";
@@ -823,9 +961,15 @@ int main(int argc, char** argv) {
 
         // Process audio triggers & enforce AD envelope decay-duration lockout on transients
         bool rawOnsetTriggered = audioEngine.consumeOnsetEvent();
-        float currentBpm = audioEngine.getCurrentBpm();
-        bool doubleTime = audioEngine.isDoubleTimeEnabled();
-        modSystem.update(dt, currentBpm, currentRms, rawOnsetTriggered, doubleTime);
+        modSystem.update(dt,
+                         currentBpm,
+                         currentRms,
+                         rawOnsetTriggered,
+                         doubleTime,
+                         activeBeatsPerBar,
+                         tempoState.musicalClockActive,
+                         tempoState.continuousBeat,
+                         tempoState.displayQuarterBpm);
 
         bool transientTriggered = modSystem.adEnvelope.lastTriggerAccepted;
         if (transientTriggered) {
@@ -833,12 +977,10 @@ int main(int argc, char** argv) {
             visualTransientIntensity = 1.0f;
             shaderFlash = visualParams.transientFlashEnabled ? visualParams.transientFlash : 0.0f;
         }
-        bool beatTriggered = audioEngine.consumeBeatEvent();
         if (beatTriggered) {
-            ++masterBeatCount;
             visualBeatIntensity = 1.0f;
-            noiseRand1.onBeat(masterBeatCount, visualParams.bfg1.basis, 8);
-            noiseRand2.onBeat(masterBeatCount, visualParams.bfg2.basis, 8);
+            noiseRand1.onBeat(masterBeatCount, visualParams.bfg1.basis, 8, activeBeatsPerBar);
+            noiseRand2.onBeat(masterBeatCount, visualParams.bfg2.basis, 8, activeBeatsPerBar);
         }
 
         // Decay indicators
@@ -847,7 +989,12 @@ int main(int argc, char** argv) {
         shaderFlash = std::max(0.0f, shaderFlash - dt * 4.0f);
 
         // Update Mood Machine (tempo-synced high-contrast complementary duotone colors)
-        moodMachine.update(dt, currentBpm, visualParams.twoTonr.color1, visualParams.twoTonr.color2, doubleTime);
+        moodMachine.update(dt,
+                           currentBpm,
+                           visualParams.twoTonr.color1,
+                           visualParams.twoTonr.color2,
+                           doubleTime,
+                           activeBeatsPerBar);
 
         // Calculate user-assigned modulations applied to visual parameters
         modSystem.apply(visualParams, shaderFlash, effectiveParams, effectiveFlash);
@@ -947,7 +1094,12 @@ int main(int argc, char** argv) {
                 mediaLayer.nextItem(mediaParams.shuffle);
             }
             if (mediaLayer.hasMedia()) {
-                mediaLayer.update(dt, beatTriggered, masterBeatCount, mediaParams);
+                mediaLayer.update(dt,
+                                  beatTriggered,
+                                  masterBeatCount,
+                                  mediaParams,
+                                  activeBeatsPerBar,
+                                  tempoState.musicalClockActive);
             }
 
             if (pendingMilkResetIdle) {
@@ -991,7 +1143,8 @@ int main(int argc, char** argv) {
                                      static_cast<int>(masterBeatCount & 0x7FFFFFFFull),
                                      currentBpm,
                                      doubleTime,
-                                     milkParams);
+                                     milkParams,
+                                     activeBeatsPerBar);
             }
         }
 
@@ -1012,9 +1165,35 @@ int main(int argc, char** argv) {
         const bool isInFsTransition = windowMonitor.isVisualInFullscreenTransition();
         const bool needsVisCtxUpdate = isVisualizerOpen && windowMonitor.consumeNeedsContextUpdate();
 
+        if (pendingRecStop) {
+            pendingRecStop = false;
+            mediaRecorder.stop(audioEngine);
+            audioSettingsMgr.saveNow(audioEngine, &tempoClock, &midiClockInput, &recParams);
+        }
+        if (pendingRecStart) {
+            pendingRecStart = false;
+            if (!mediaRecorder.isRecording()) {
+                glfwMakeContextCurrent(visualWindow);
+                int visFbW = 0, visFbH = 0;
+                glfwGetFramebufferSize(visualWindow, &visFbW, &visFbH);
+                if (visFbW > 0 && visFbH > 0) {
+                    lastValidVisualW = visFbW;
+                    lastValidVisualH = visFbH;
+                }
+                int recW = 0, recH = 0;
+                MediaRecorder::resolveRecordingSize(recParams.resolutionMode,
+                                                    visFbW, visFbH,
+                                                    lastValidVisualW, lastValidVisualH,
+                                                    recW, recH);
+                audioSettingsMgr.saveNow(audioEngine, &tempoClock, &midiClockInput, &recParams);
+                mediaRecorder.start(recParams, recW, recH, audioEngine);
+            }
+        }
+
         // Always render visual pipeline whenever the visualizer window, video output,
-        // or the Control Center window is open so the live Preview remains active at all times.
-        bool renderVisual = isVisualizerOpen || videoOutParams.enabled || videoOutput.isActive() || IsWindowOpen(controlWindow);
+        // active recording, or the Control Center window is open so recording & Preview stay live.
+        bool renderVisual = isVisualizerOpen || videoOutParams.enabled || videoOutput.isActive() ||
+                            mediaRecorder.isRecording() || IsWindowOpen(controlWindow);
         if (isVisualizerOpen && isInFsTransition) {
             if (!needsVisCtxUpdate &&
                 lastTransitionRenderTime >= 0.0 &&
@@ -1046,7 +1225,7 @@ int main(int argc, char** argv) {
                                  visualRenderer, effectiveParams, time1, time2, effectiveFlash,
                                  projectMLayer, milkParams,
                                  mediaLayer, effectiveMediaScale, mediaOffsetX, mediaOffsetY, mediaParams.opacity,
-                                 videoOutput, videoOutParams, &previewCapturer);
+                                 videoOutput, videoOutParams, &previewCapturer, &mediaRecorder, nowTime);
 
             int vw = 0, vh = 0;
             if (isVisualizerOpen) {
@@ -1132,6 +1311,8 @@ int main(int argc, char** argv) {
                                        ImGuiWindowFlags_NoCollapse |
                                        ImGuiWindowFlags_NoScrollbar |
                                        ImGuiWindowFlags_NoScrollWithMouse;
+
+        const RecordingStats recStats = mediaRecorder.stats();
 
         ImGui::Begin("Fatakda Control Center", nullptr, window_flags);
 
@@ -1283,11 +1464,27 @@ int main(int argc, char** argv) {
                 presetStatusUntil = nowTime + 3.0;
             }
 
+            if (recStats.isRecording) {
+                ImGui::SameLine(0.0f, 10.0f);
+                ImGui::SetCursorPosY(headerStartY + ctrlOffsetY + 2.0f);
+                const int totalSec = static_cast<int>(std::floor(std::max(0.0, recStats.elapsedSeconds)));
+                const int hrs = totalSec / 3600;
+                const int mins = (totalSec % 3600) / 60;
+                const int secs = totalSec % 60;
+                if (hrs > 0) {
+                    ImGui::TextColored(FatakdaTheme::kCrimsonRed, "[REC %d:%02d:%02d]", hrs, mins, secs);
+                } else {
+                    ImGui::TextColored(FatakdaTheme::kCrimsonRed, "[REC %02d:%02d]", mins, secs);
+                }
+            }
+
             if (presetPlaylist.isAutoCycleEnabled() && presetPlaylist.itemCount() > 0) {
                 ImGui::SameLine(0.0f, 10.0f);
                 ImGui::SetCursorPosY(headerStartY + ctrlOffsetY + 2.0f);
                 int cueDisplay = (presetPlaylist.activeItemIndex() >= 0) ? (presetPlaylist.activeItemIndex() + 1) : 1;
-                std::string badgeRem = PresetPlaylist::formatCountdownMMSS(presetPlaylist.remainingSeconds());
+                std::string badgeRem = useMusicalPlaylist
+                    ? (PresetPlaylist::formatCountdownBarsBeats(presetPlaylist.remainingBeats(activeBeatsPerBar), activeBeatsPerBar) + "b")
+                    : PresetPlaylist::formatCountdownMMSS(presetPlaylist.remainingSeconds());
                 ImGui::TextColored(FatakdaTheme::kEmeraldGreen,
                                    "[PLAYLIST %d/%d %s]",
                                    cueDisplay,
@@ -1396,7 +1593,7 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Pill Tab Switcher (Controls | Preset Playlist)
+        // Pill Tab Switcher (Controls | Preset Playlist | Record)
         {
             const ImVec4 controlsTabCol = (activeMainTab == 0) ? FatakdaTheme::kCobaltBlue : FatakdaTheme::kTabInactive;
             if (FatakdaTheme::DrawColoredButton("Controls", controlsTabCol, 86.0f, 22.0f, 6.0f, activeMainTab == 0)) {
@@ -1406,6 +1603,16 @@ int main(int argc, char** argv) {
             const ImVec4 playlistTabCol = (activeMainTab == 1) ? FatakdaTheme::kCobaltBlue : FatakdaTheme::kTabInactive;
             if (FatakdaTheme::DrawColoredButton("Preset Playlist", playlistTabCol, 124.0f, 22.0f, 6.0f, activeMainTab == 1)) {
                 activeMainTab = 1;
+            }
+            ImGui::SameLine(0.0f, 8.0f);
+            ImVec4 recordTabCol = FatakdaTheme::kTabInactive;
+            if (recStats.isRecording) {
+                recordTabCol = FatakdaTheme::kCrimsonRed;
+            } else if (activeMainTab == 2) {
+                recordTabCol = FatakdaTheme::kCobaltBlue;
+            }
+            if (FatakdaTheme::DrawColoredButton("Record", recordTabCol, 86.0f, 22.0f, 6.0f, activeMainTab == 2)) {
+                activeMainTab = 2;
             }
         }
 
@@ -1459,7 +1666,8 @@ int main(int argc, char** argv) {
                         DrawPatternPanel("Pattern1", "Pattern #1",
                                          visualParams.bfg1, effectiveParams.bfg1, 0.0f,
                                          modSystem.modZoom1, modSystem.modSpeed1,
-                                         noiseRand1, masterBeatCount, patternBasisNames,
+                                         noiseRand1, masterBeatCount, activeBeatsPerBar,
+                                         tempoState.musicalClockActive, patternBasisNames,
                                          patW, topRowH);
 
                         ImGui::SameLine(0.0f, kSubGap);
@@ -1533,7 +1741,7 @@ int main(int argc, char** argv) {
                                 ImGui::SetTooltip("Tempo-synced high-contrast color morphing (Psych! mode)");
                             }
                             if (moodMachine.enabled) {
-                                const char* moodSpeedLabels[] = { "1 Beat", "2 Beats", "4 Beats", "8 Beats" };
+                                const char* moodSpeedLabels[] = { "1 Beat", "2 Beats", "1 Bar", "2 Bars" };
                                 centerXFor(kColorBtnW);
                                 ImGui::SetNextItemWidth(kColorBtnW);
                                 ImGui::Combo("##MoodMorphSpeed", &moodMachine.morphBeatsChoice, moodSpeedLabels, 4);
@@ -1563,7 +1771,8 @@ int main(int argc, char** argv) {
                         DrawPatternPanel("Pattern2", "Pattern #2",
                                          visualParams.bfg2, effectiveParams.bfg2, 42.0f,
                                          modSystem.modZoom2, modSystem.modSpeed2,
-                                         noiseRand2, masterBeatCount, patternBasisNames,
+                                         noiseRand2, masterBeatCount, activeBeatsPerBar,
+                                         tempoState.musicalClockActive, patternBasisNames,
                                          synthAvailW - patW - kColPanelW - kSubGap * 2.0f, topRowH);
 
                         // Mixer & Tone Controls Row
@@ -1703,9 +1912,9 @@ int main(int argc, char** argv) {
                         ImGui::SameLine(0.0f, 4.0f);
                         const char* autoCycleModes[] = {
                             "Manual",
-                            "4 beats",
-                            "8 beats",
-                            "16 beats",
+                            "1 bar",
+                            "2 bars",
+                            "4 bars",
                             "5s",
                             "10s"
                         };
@@ -1848,30 +2057,30 @@ int main(int argc, char** argv) {
                             const float eighthMs = MilkBeatCycleScheduler::eighthNoteSeconds(currentBpm, doubleTime) * 1000.0f;
                             ImGui::SetTooltip(milkParams.hardCut
                                                   ? "Hard Cut on beat"
-                                                  : "Soft Cut: 1/8 note pre-beat transition (%.0f ms @ %.1f BPM)",
+                                                  : "Soft Cut: pre-beat transition (%.0f ms @ %.1f BPM)",
                                               eighthMs, ResolveModulationBpm(currentBpm, doubleTime));
                         }
 
                         ImGui::SameLine(0.0f, 4.0f);
                         const char* milkCycleModes[] = {
                             "Manual",
-                            "4 beats",
-                            "8 beats",
-                            "16 beats",
-                            "32 beats",
-                            "64 beats"
+                            "1 bar",
+                            "2 bars",
+                            "4 bars",
+                            "8 bars",
+                            "16 bars"
                         };
                         ImGui::SetNextItemWidth(86.0f);
                         ImGui::Combo("##MilkCycle", &milkParams.autoCycleMode, milkCycleModes, 6);
 
                         {
-                            const int cycleInterval = ProjectMLayer::autoCycleBeatsForMode(milkParams.autoCycleMode);
+                            const int cycleInterval = ProjectMLayer::autoCycleBeatsForMode(milkParams.autoCycleMode, activeBeatsPerBar);
                             const float eighthMs = MilkBeatCycleScheduler::eighthNoteSeconds(currentBpm, doubleTime) * 1000.0f;
                             ImGui::SameLine(0.0f, 6.0f);
                             ImGui::PushFont(nullptr, style.FontSizeBase * 0.80f);
                             ImGui::AlignTextToFramePadding();
                             if (cycleInterval > 0) {
-                                int step = NoiseLayerRandomizer::displayStep(masterBeatCount, cycleInterval);
+                                int step = tempoClock.displayStepForInterval(cycleInterval);
                                 ImGui::TextColored(FatakdaTheme::kTextMuted, "%d/%db | 1/8:%.0fms", step, cycleInterval, eighthMs);
                             } else {
                                 ImGui::TextColored(FatakdaTheme::kTextMuted, "1/8:%.0fms", eighthMs);
@@ -1976,7 +2185,7 @@ int main(int argc, char** argv) {
                                     if (ImGui::Selectable(label.c_str(), isSelected)) {
                                         selectedDeviceIdx = static_cast<int>(i);
                                         audioEngine.startStream(devices[selectedDeviceIdx].id);
-                                        audioSettingsMgr.saveNow(audioEngine);
+                                        audioSettingsMgr.saveNow(audioEngine, &tempoClock, &midiClockInput, &recParams);
                                     }
                                     if (isSelected) ImGui::SetItemDefaultFocus();
                                 }
@@ -2006,7 +2215,7 @@ int main(int argc, char** argv) {
                                     bool isSelected = (currentSR == sampleRates[i]);
                                     if (ImGui::Selectable(sampleRateLabels[i], isSelected)) {
                                         audioEngine.setSampleRate(sampleRates[i]);
-                                        audioSettingsMgr.saveNow(audioEngine);
+                                        audioSettingsMgr.saveNow(audioEngine, &tempoClock, &midiClockInput, &recParams);
                                     }
                                     if (isSelected) ImGui::SetItemDefaultFocus();
                                 }
@@ -2022,7 +2231,7 @@ int main(int argc, char** argv) {
                                     bool isSelected = (currentBuf == bufferSizes[i]);
                                     if (ImGui::Selectable(bufferSizeLabels[i], isSelected)) {
                                         audioEngine.setBufferSize(bufferSizes[i]);
-                                        audioSettingsMgr.saveNow(audioEngine);
+                                        audioSettingsMgr.saveNow(audioEngine, &tempoClock, &midiClockInput, &recParams);
                                     }
                                     if (isSelected) ImGui::SetItemDefaultFocus();
                                 }
@@ -2081,7 +2290,7 @@ int main(int argc, char** argv) {
                                                                 lpfBtnW, 24.0f)) {
                                 filterEnabled = !filterEnabled;
                                 audioEngine.setFilterEnabled(filterEnabled);
-                                audioSettingsMgr.saveNow(audioEngine);
+                                audioSettingsMgr.saveNow(audioEngine, &tempoClock, &midiClockInput, &recParams);
                             }
                             if (ImGui::IsItemHovered()) {
                                 ImGui::SetTooltip(filterEnabled
@@ -2137,65 +2346,281 @@ int main(int argc, char** argv) {
                         }
                         FatakdaTheme::EndInsetPanel();
 
-                        // Row 3: T badge | Beat pill | Min BPM | Max BPM | 2x & Reset
+                        // Row 3: T badge + Beat pill + Tempo Source | Dynamic Mode Controls | Rate & Reset/Align
                         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + kSubGap);
                         if (FatakdaTheme::BeginInsetPanel("##BeatInset", ImVec2(availW, row3H))) {
-                            float bpm = audioEngine.getCurrentBpm();
-                            float rawBpm = audioEngine.getRawBpm();
-                            bool isHalved = audioEngine.isBpmHalved();
-                            bool isDoubleTime = audioEngine.isDoubleTimeEnabled();
-                            float certainty = audioEngine.getTempoCertainty();
-
+                            const float beatAvailW = ImGui::GetContentRegionAvail().x;
                             const float topY = ImGui::GetCursorPosY();
-                            ImGui::SetCursorPosY(topY + 13.0f);
-                            FatakdaTheme::DrawTransientBadge(visualTransientIntensity, 18.0f,
+                            constexpr float kCol1W = 124.0f;
+                            constexpr float kCol3W = 58.0f;
+                            const float col2W = std::max(120.0f, beatAvailW - kCol1W - kCol3W - 12.0f);
+
+                            // Column 1: [T] + [Beat/Bar Pill] above [Tempo Source]
+                            ImGui::BeginGroup();
+                            ImGui::SetCursorPosY(topY + 2.0f);
+                            FatakdaTheme::DrawTransientBadge(visualTransientIntensity, 16.0f,
                                                              modSystem.adEnvelope.lockoutRemaining * 1000.0f,
                                                              acceptedTransientCount,
                                                              audioEngine.getOnsetCount());
 
-                            ImGui::SameLine(0.0f, 10.0f);
-                            ImGui::SetCursorPosY(topY + 15.0f);
-                            FatakdaTheme::DrawBeatIndicatorBox(visualBeatIntensity, bpm, isDoubleTime, isHalved, 82.0f, 34.0f);
-                            if (ImGui::IsItemHovered()) {
-                                ImGui::SetTooltip("BPM: %.1f (Raw: %.1f, Cert: %.0f%%) | 8-Beat Step: %d/8",
-                                                  bpm, rawBpm, certainty * 100.0f,
-                                                  NoiseLayerRandomizer::displayStep(masterBeatCount, 8));
+                            ImGui::SameLine(0.0f, 6.0f);
+                            ImGui::SetCursorPosY(topY + 2.0f);
+                            char beatSubBuf[32] = "";
+                            char beatTipBuf[192] = "";
+                            if (tempoState.musicalClockActive) {
+                                std::snprintf(beatSubBuf, sizeof(beatSubBuf), "Bar %d.%d",
+                                              tempoState.currentBar, tempoState.beatInBar);
+                                const char* modeLabel = (tempoState.mode == TempoSourceMode::Manual) ? "Manual" :
+                                                        (tempoState.mode == TempoSourceMode::Link) ? "Ableton Link" : "MIDI Clock";
+                                const char* statusWord = (tempoState.mode == TempoSourceMode::Manual) ? "Running" :
+                                                         (tempoState.locked ? (tempoState.dawPlaying ? "Synced" : "Freewheel")
+                                                                            : "Freewheel");
+                                std::snprintf(beatTipBuf, sizeof(beatTipBuf),
+                                              "%s (%s) | %.1f BPM (%d/%d) | Bar %d.%d",
+                                              modeLabel, statusWord,
+                                              tempoState.displayQuarterBpm,
+                                              tempoState.timeSig.numerator, tempoState.timeSig.denominator,
+                                              tempoState.currentBar, tempoState.beatInBar);
+                            } else {
+                                const int twoBarBeats = NoiseLayerRandomizer::twoBarBeatCount(activeBeatsPerBar);
+                                std::snprintf(beatTipBuf, sizeof(beatTipBuf),
+                                              "Auto (BTT) | BPM: %.1f (Raw: %.1f, Cert: %.0f%%) | 2-Bar Step: %d/%d",
+                                              tempoState.displayQuarterBpm, tempoState.rawBpm,
+                                              tempoState.tempoCertainty * 100.0f,
+                                              tempoClock.displayStepForInterval(twoBarBeats), twoBarBeats);
                             }
+                            FatakdaTheme::DrawBeatIndicatorBox(visualBeatIntensity,
+                                                               tempoState.displayQuarterBpm,
+                                                               tempoState.isDoubleTime,
+                                                               tempoState.isHalved,
+                                                               82.0f, 36.0f,
+                                                               tempoState.musicalClockActive ? beatSubBuf : nullptr,
+                                                               beatTipBuf);
 
-                            ImGui::SameLine(0.0f, 10.0f);
-                            ImGui::SetCursorPosY(topY);
-                            FatakdaUI::KnobStyle bpmOpt;
-                            bpmOpt.diameter = 30.0f;
-                            bpmOpt.cellWidth = 64.0f;
-                            bpmOpt.accentColor = FatakdaTheme::kColTealU32;
-                            bpmOpt.tooltip = "Minimum tempo tracker search BPM (double-click resets to 50)";
-                            if (FatakdaUI::KnobFloat("Min BPM", "##MinBPM", &minBpmVal, 40.0f, 260.0f, 50.0f, "%.0f", bpmOpt)) {
-                                if (minBpmVal > maxBpmVal - 5.0f) minBpmVal = maxBpmVal - 5.0f;
-                                audioEngine.setTempoRange(static_cast<double>(minBpmVal), static_cast<double>(maxBpmVal));
+                            ImGui::SetCursorPosY(topY + 42.0f);
+                            int modeIdx = static_cast<int>(tempoClock.mode());
+                            const char* tempoModeLabels[] = { "Auto (BTT)", "Manual", "Link", "MIDI Clock" };
+                            ImGui::SetNextItemWidth(kCol1W);
+                            if (ImGui::Combo("##TempoSource", &modeIdx, tempoModeLabels, 4)) {
+                                tempoClock.setMode(static_cast<TempoSourceMode>(modeIdx), audioEngine, linkSync);
+                                audioSettingsMgr.saveNow(audioEngine, &tempoClock, &midiClockInput, &recParams);
                             }
+                            if (ImGui::IsItemHovered()) {
+                                ImGui::SetTooltip("Tempo Source (Auto BTT, Manual, Ableton Link, or MIDI Clock)\nNon-Auto modes bypass BTT beat tracking while keeping transient detection active.");
+                            }
+                            ImGui::EndGroup();
 
                             ImGui::SameLine(0.0f, 6.0f);
-                            ImGui::SetCursorPosY(topY);
-                            bpmOpt.tooltip = "Maximum tempo tracker search BPM (double-click resets to 200)";
-                            if (FatakdaUI::KnobFloat("Max BPM", "##MaxBPM", &maxBpmVal, 40.0f, 260.0f, 200.0f, "%.0f", bpmOpt)) {
-                                if (maxBpmVal < minBpmVal + 5.0f) maxBpmVal = minBpmVal + 5.0f;
-                                audioEngine.setTempoRange(static_cast<double>(minBpmVal), static_cast<double>(maxBpmVal));
-                            }
 
-                            ImGui::SameLine(0.0f, 10.0f);
-                            ImGui::SetCursorPosY(topY + 9.0f);
+                            // Column 2: Dynamic controls per Tempo Source
+                            ImGui::SetCursorPosY(topY);
+                            if (ImGui::BeginChild("##TempoCol2", ImVec2(col2W, 0.0f), ImGuiChildFlags_None,
+                                                  ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+                                auto drawTimeSignatureControls = [&](bool showBadge, const char* badgeText, ImVec4 badgeCol) {
+                                    TimeSignature ts = tempoClock.timeSignature();
+                                    static constexpr const char* kNumLabels[] = {
+                                        "1", "2", "3", "4", "5", "6", "7", "8",
+                                        "9", "10", "11", "12", "13", "14", "15", "16"
+                                    };
+                                    static constexpr int kDens[] = { 2, 4, 8, 16 };
+                                    static constexpr const char* kDenLabels[] = { "2", "4", "8", "16" };
+                                    int numIdx = std::clamp(ts.numerator - 1, 0, 15);
+                                    int denIdx = 1;
+                                    for (int d = 0; d < 4; ++d) {
+                                        if (kDens[d] == ts.denominator) {
+                                            denIdx = d;
+                                            break;
+                                        }
+                                    }
+
+                                    if (col2W >= 188.0f) {
+                                        ImGui::PushFont(nullptr, style.FontSizeBase * 0.85f);
+                                        ImGui::AlignTextToFramePadding();
+                                        ImGui::TextColored(FatakdaTheme::kTextMuted, "Sig");
+                                        ImGui::PopFont();
+                                        ImGui::SameLine(0.0f, 4.0f);
+                                    }
+                                    ImGui::SetNextItemWidth(42.0f);
+                                    if (ImGui::Combo("##TimeSigNum", &numIdx, kNumLabels, 16)) {
+                                        tempoClock.setTimeSignature(numIdx + 1, kDens[denIdx]);
+                                        audioSettingsMgr.saveNow(audioEngine, &tempoClock, &midiClockInput, &recParams);
+                                    }
+                                    ImGui::SameLine(0.0f, 3.0f);
+                                    ImGui::AlignTextToFramePadding();
+                                    ImGui::TextColored(FatakdaTheme::kTextMuted, "/");
+                                    ImGui::SameLine(0.0f, 3.0f);
+                                    ImGui::SetNextItemWidth(42.0f);
+                                    if (ImGui::Combo("##TimeSigDen", &denIdx, kDenLabels, 4)) {
+                                        tempoClock.setTimeSignature(numIdx + 1, kDens[denIdx]);
+                                        audioSettingsMgr.saveNow(audioEngine, &tempoClock, &midiClockInput, &recParams);
+                                    }
+                                    if (ImGui::IsItemHovered()) {
+                                        ImGui::SetTooltip("Time signature (%d/%d): drives bars, 2-bar switches, Link quantum & MIDI ticks",
+                                                          numIdx + 1, kDens[denIdx]);
+                                    }
+                                    if (showBadge && ImGui::GetContentRegionAvail().x >= 36.0f) {
+                                        ImGui::SameLine(0.0f, 6.0f);
+                                        ImGui::PushFont(nullptr, style.FontSizeBase * 0.80f);
+                                        ImGui::AlignTextToFramePadding();
+                                        ImGui::TextColored(badgeCol, "%s", badgeText);
+                                        ImGui::PopFont();
+                                    }
+                                };
+
+                                if (tempoClock.mode() == TempoSourceMode::AutoBtt) {
+                                    FatakdaUI::KnobStyle bpmOpt;
+                                    bpmOpt.diameter = 29.0f;
+                                    bpmOpt.cellWidth = std::max(54.0f, std::floor((col2W - 6.0f) * 0.5f));
+                                    bpmOpt.accentColor = FatakdaTheme::kColTealU32;
+                                    bpmOpt.tooltip = "Minimum tempo tracker search BPM (double-click resets to 50)";
+                                    if (FatakdaUI::KnobFloat("Min BPM", "##MinBPM", &minBpmVal, 40.0f, 260.0f, 50.0f, "%.0f", bpmOpt)) {
+                                        if (minBpmVal > maxBpmVal - 5.0f) minBpmVal = maxBpmVal - 5.0f;
+                                        audioEngine.setTempoRange(static_cast<double>(minBpmVal), static_cast<double>(maxBpmVal));
+                                    }
+                                    ImGui::SameLine(0.0f, 6.0f);
+                                    bpmOpt.tooltip = "Maximum tempo tracker search BPM (double-click resets to 200)";
+                                    if (FatakdaUI::KnobFloat("Max BPM", "##MaxBPM", &maxBpmVal, 40.0f, 260.0f, 200.0f, "%.0f", bpmOpt)) {
+                                        if (maxBpmVal < minBpmVal + 5.0f) maxBpmVal = minBpmVal + 5.0f;
+                                        audioEngine.setTempoRange(static_cast<double>(minBpmVal), static_cast<double>(maxBpmVal));
+                                    }
+                                } else if (tempoClock.mode() == TempoSourceMode::Manual) {
+                                    ImGui::SetCursorPosY(8.0f);
+                                    float manualBpmVal = tempoClock.manualBpm();
+                                    constexpr float kTapW = 46.0f;
+                                    ImGui::SetNextItemWidth(std::max(72.0f, col2W - kTapW - 4.0f));
+                                    if (ImGui::DragFloat("##ManualBpm", &manualBpmVal, 0.25f, kMinManualBpm, kMaxManualBpm, "%.1f BPM")) {
+                                        tempoClock.setManualBpm(manualBpmVal);
+                                        audioSettingsMgr.markDirty(nowTime);
+                                    }
+                                    if (ImGui::IsItemHovered()) {
+                                        ImGui::SetTooltip("Drag horizontally or double-click / Cmd+click to type exact BPM (20 - 300)");
+                                    }
+                                    ImGui::SameLine(0.0f, 4.0f);
+                                    if (FatakdaTheme::DrawColoredButton("Tap##TapTempo", FatakdaTheme::kCobaltBlue, kTapW, 21.0f)) {
+                                        tempoClock.tapTempo();
+                                        audioSettingsMgr.markDirty(nowTime);
+                                    }
+                                    if (ImGui::IsItemHovered()) {
+                                        ImGui::SetTooltip("Tap repeatedly to set manual tempo and align beat");
+                                    }
+
+                                    ImGui::SetCursorPosY(40.0f);
+                                    drawTimeSignatureControls(true, "BYPASS", FatakdaTheme::kTealAccent);
+                                } else if (tempoClock.mode() == TempoSourceMode::Link) {
+                                    ImGui::SetCursorPosY(8.0f);
+                                    char linkStatus[48];
+                                    ImVec4 linkCol = FatakdaTheme::kAmberGold;
+                                    if (tempoState.linkPeers > 0) {
+                                        if (tempoState.dawPlaying) {
+                                            std::snprintf(linkStatus, sizeof(linkStatus), "LINK (%zu) PLAY", tempoState.linkPeers);
+                                            linkCol = FatakdaTheme::kEmeraldGreen;
+                                        } else {
+                                            std::snprintf(linkStatus, sizeof(linkStatus), "LINK (%zu) FREE", tempoState.linkPeers);
+                                            linkCol = FatakdaTheme::kTealAccent;
+                                        }
+                                    } else {
+                                        std::snprintf(linkStatus, sizeof(linkStatus), "WAIT (FREE)");
+                                    }
+                                    ImGui::AlignTextToFramePadding();
+                                    ImGui::TextColored(linkCol, "%s", linkStatus);
+                                    if (ImGui::IsItemHovered()) {
+                                        ImGui::SetTooltip(tempoState.linkPeers > 0
+                                                              ? "Ableton Link active (%zu peer%s); continues freewheeling if transport stops"
+                                                              : "Waiting for Ableton Link peers (freewheeling at last known BPM)",
+                                                          tempoState.linkPeers,
+                                                          tempoState.linkPeers == 1 ? "" : "s");
+                                    }
+
+                                    ImGui::SetCursorPosY(40.0f);
+                                    drawTimeSignatureControls(false, "", FatakdaTheme::kTextMuted);
+                                } else { // MidiClock
+                                    ImGui::SetCursorPosY(8.0f);
+                                    std::string midiPreview = midiClockInput.selectedSourceName();
+                                    if (midiPreview.empty()) {
+                                        midiPreview = MidiClockInput::supportsVirtualPort()
+                                            ? "Fatakda v2 Clock In"
+                                            : (midiSources.empty() ? "No MIDI In" : "Select MIDI");
+                                    }
+                                    static bool midiComboWasOpen = false;
+                                    ImGui::SetNextItemWidth(col2W);
+                                    const bool comboOpen = ImGui::BeginCombo("##MidiClockSource", midiPreview.c_str());
+                                    if (comboOpen && !midiComboWasOpen) {
+                                        midiSources = midiClockInput.refreshSources();
+                                    }
+                                    midiComboWasOpen = comboOpen;
+                                    if (comboOpen) {
+                                        for (size_t i = 0; i < midiSources.size(); ++i) {
+                                            const bool isSel = (midiSources[i].name == midiClockInput.selectedSourceName());
+                                            std::string lbl = midiSources[i].isVirtual
+                                                ? (midiSources[i].name + " (Virtual)")
+                                                : midiSources[i].name;
+                                            if (ImGui::Selectable(lbl.c_str(), isSel)) {
+                                                midiClockInput.selectSourceByName(midiSources[i].name);
+                                                audioSettingsMgr.saveNow(audioEngine, &tempoClock, &midiClockInput, &recParams);
+                                            }
+                                            if (isSel) ImGui::SetItemDefaultFocus();
+                                        }
+                                        if (midiSources.empty()) {
+                                            ImGui::TextDisabled("(No MIDI inputs found)");
+                                        }
+                                        ImGui::EndCombo();
+                                    }
+                                    if (ImGui::IsItemHovered()) {
+                                        ImGui::SetTooltip("Select MIDI Clock input source (0xF8 / Start / Stop / SPP)");
+                                    }
+
+                                    ImGui::SetCursorPosY(40.0f);
+                                    const char* midiBadge = tempoState.locked ? "LOCK" : "FREE";
+                                    ImVec4 midiBadgeCol = tempoState.locked ? FatakdaTheme::kEmeraldGreen : FatakdaTheme::kAmberGold;
+                                    drawTimeSignatureControls(true, midiBadge, midiBadgeCol);
+                                }
+                            }
+                            ImGui::EndChild();
+
+                            ImGui::SameLine(0.0f, 6.0f);
+
+                            // Column 3: Rate multiplier + Reset / Align Beat 1
+                            ImGui::SetCursorPosY(topY + 8.0f);
                             ImGui::BeginGroup();
                             const float beatBtnW = std::max(54.0f, ImGui::GetContentRegionAvail().x);
-                            if (FatakdaTheme::DrawColoredButton("2x###DoubleTime",
-                                                                isDoubleTime ? FatakdaTheme::kEmeraldGreen : FatakdaTheme::kCobaltBlue,
-                                                                beatBtnW, 21.0f)) {
-                                audioEngine.setDoubleTimeEnabled(!isDoubleTime);
-                            }
-                            if (FatakdaTheme::DrawColoredButton("Reset##ResetTracker", FatakdaTheme::kCobaltBlue, beatBtnW, 21.0f)) {
-                                audioEngine.resetBeatTracker();
-                                masterBeatCount = 0;
-                                mediaLayer.resetCycleCounters();
-                                projectMLayer.resetCycleCounters();
+                            if (tempoClock.mode() == TempoSourceMode::AutoBtt) {
+                                const bool isDbl = audioEngine.isDoubleTimeEnabled();
+                                if (FatakdaTheme::DrawColoredButton("2x###DoubleTime",
+                                                                    isDbl ? FatakdaTheme::kEmeraldGreen : FatakdaTheme::kCobaltBlue,
+                                                                    beatBtnW, 21.0f)) {
+                                    audioEngine.setDoubleTimeEnabled(!isDbl);
+                                }
+                                if (FatakdaTheme::DrawColoredButton("Reset##ResetTracker", FatakdaTheme::kCobaltBlue, beatBtnW, 21.0f)) {
+                                    tempoClock.resetAll(audioEngine);
+                                    mediaLayer.resetCycleCounters();
+                                    projectMLayer.resetCycleCounters();
+                                }
+                            } else {
+                                const int rc = tempoClock.rateChoice();
+                                const char* rateLabel = (rc == 0) ? "1/2x###TempoRate" :
+                                                        (rc == 2) ? "2x###TempoRate" : "1x###TempoRate";
+                                const ImVec4 rateCol = (rc == 1) ? FatakdaTheme::kCobaltBlue : FatakdaTheme::kEmeraldGreen;
+                                if (FatakdaTheme::DrawColoredButton(rateLabel, rateCol, beatBtnW, 21.0f)) {
+                                    int nextRc = (rc == 1) ? 2 : (rc == 2 ? 0 : 1);
+                                    tempoClock.setRateChoice(nextRc, audioEngine);
+                                    audioSettingsMgr.saveNow(audioEngine, &tempoClock, &midiClockInput, &recParams);
+                                }
+                                if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
+                                    tempoClock.setRateChoice(1, audioEngine);
+                                    audioSettingsMgr.saveNow(audioEngine, &tempoClock, &midiClockInput, &recParams);
+                                }
+                                if (ImGui::IsItemHovered()) {
+                                    ImGui::SetTooltip("Beat rate multiplier (click to cycle 1x / 2x / 1/2x; right-click resets to 1x)");
+                                }
+
+                                if (FatakdaTheme::DrawColoredButton("Align##ResetTracker", FatakdaTheme::kCobaltBlue, beatBtnW, 21.0f)) {
+                                    tempoClock.resetAll(audioEngine);
+                                    mediaLayer.resetCycleCounters();
+                                    projectMLayer.resetCycleCounters();
+                                }
+                                if (ImGui::IsItemHovered()) {
+                                    ImGui::SetTooltip("Snap Bar 1, Beat 1 to right now and reset cycle counters");
+                                }
                             }
                             ImGui::EndGroup();
                         }
@@ -2237,7 +2662,7 @@ int main(int argc, char** argv) {
                             ImGui::PushFont(nullptr, style.FontSizeBase * 0.85f);
                             ImGui::TextColored(FatakdaTheme::kTextMuted, "Decay");
                             ImGui::PopFont();
-                            const char* decayBeatsOptions[] = { "1/4 Beat", "1/2 Beat", "1 Beat", "2 Beats", "4 Beats" };
+                            const char* decayBeatsOptions[] = { "1/4 Beat", "1/2 Beat", "1 Beat", "2 Beats", "1 Bar" };
                             ImGui::SetNextItemWidth(decayComboW);
                             ImGui::Combo("##ADDecayBeats", &modSystem.adEnvelope.decayBeatsChoice, decayBeatsOptions, 5);
                             const char* decayCurveOptions[] = { "Exp", "Linear" };
@@ -2275,14 +2700,14 @@ int main(int argc, char** argv) {
                             ImGui::PopFont();
 
                             ImGui::PushFont(nullptr, style.FontSizeBase * 0.85f);
-                            ImGui::TextColored(FatakdaTheme::kTextMuted, "Rate @ %.0f BPM", modSystem.tempoLFO.currentEffectiveBpm);
+                            ImGui::TextColored(FatakdaTheme::kTextMuted, "Rate @ %.0f BPM", modSystem.tempoLFO.displayQuarterBpm);
                             ImGui::PopFont();
 
                             const char* lfoWaveforms[] = { "Sine", "Triangle", "Saw Up", "Saw Down", "Square" };
                             ImGui::SetNextItemWidth(-1.0f);
                             ImGui::Combo("##LFOWave", &modSystem.tempoLFO.waveform, lfoWaveforms, 5);
 
-                            const char* lfoRates[] = { "1/4 Beat", "1/2 Beat", "1 Beat", "2 Beats", "4 Beats" };
+                            const char* lfoRates[] = { "1/4 Beat", "1/2 Beat", "1 Beat", "2 Beats", "1 Bar" };
                             ImGui::SetNextItemWidth(-1.0f);
                             ImGui::Combo("##LFORate", &modSystem.tempoLFO.rateDivision, lfoRates, 5);
 
@@ -2452,7 +2877,7 @@ int main(int argc, char** argv) {
                 ImGui::PopStyleVar();
             }
             ImGui::EndChild();
-        } else {
+        } else if (activeMainTab == 1) {
             // Preset Playlist Tab: Styled to match the Fatakda card & color system
             const auto& savedPlaylists = presetPlaylist.getPlaylists();
             const auto& allPresets = presetManager.getPresets();
@@ -2520,7 +2945,9 @@ int main(int argc, char** argv) {
                 ImGui::AlignTextToFramePadding();
                 if (activeCueIdx >= 0 && activeCueIdx < static_cast<int>(queueItems.size())) {
                     const auto& activeCue = queueItems[static_cast<size_t>(activeCueIdx)];
-                    std::string activeDurStr = PresetPlaylist::formatDurationMMSS(static_cast<double>(activeCue.durationSeconds), true);
+                    std::string activeDurStr = useMusicalPlaylist
+                        ? (PresetPlaylist::formatBarsBeats(activeCue.durationBars, activeCue.durationBeats, activeBeatsPerBar) + " bars")
+                        : PresetPlaylist::formatDurationMMSS(static_cast<double>(activeCue.durationSeconds), true);
                     ImGui::TextColored(FatakdaTheme::kEmeraldGreen,
                                        "Now Playing: Cue %d/%zu (%s | %s)",
                                        activeCueIdx + 1,
@@ -2528,7 +2955,14 @@ int main(int argc, char** argv) {
                                        activeCue.presetName.c_str(),
                                        activeDurStr.c_str());
                 } else {
-                    std::string totalStr = PresetPlaylist::formatDurationMMSS(presetPlaylist.totalDurationSeconds(), false);
+                    std::string totalStr;
+                    if (useMusicalPlaylist) {
+                        const int totalB = presetPlaylist.totalDurationBeats(activeBeatsPerBar);
+                        totalStr = std::to_string(totalB / activeBeatsPerBar) + "." +
+                                   std::to_string(totalB % activeBeatsPerBar) + " bars";
+                    } else {
+                        totalStr = PresetPlaylist::formatDurationMMSS(presetPlaylist.totalDurationSeconds(), false);
+                    }
                     ImGui::TextColored(FatakdaTheme::kTextMuted, "%zu cue%s (%d ready | Total: %s)",
                                        queueItems.size(),
                                        queueItems.size() == 1 ? "" : "s",
@@ -2536,17 +2970,17 @@ int main(int argc, char** argv) {
                                        totalStr.c_str());
                 }
 
-                // Row 2: Inset Transport + Default MM:SS Timer + Quick Presets + Countdown Progress
+                // Row 2: Inset Transport + Timing Mode + Default Timer + Quick Presets + Countdown Progress
                 if (FatakdaTheme::BeginInsetPanel("##PlaylistTransportInset", ImVec2(cardW, 82.0f))) {
                     ImGui::BeginDisabled(validQueueCount == 0);
-                    if (FatakdaTheme::DrawArrowStepButton("##PlaylistPrev", "Prev", false, false, -1, FatakdaTheme::kCobaltBlue, 58.0f, 22.0f)) {
+                    if (FatakdaTheme::DrawArrowStepButton("##PlaylistPrev", "Prev", false, false, -1, FatakdaTheme::kCobaltBlue, 52.0f, 22.0f)) {
                         std::string targetName;
                         if (presetPlaylist.stepPrev(presetManager, targetName)) {
                             applyPresetByName(targetName, nowTime, "Cue:");
                         }
                     }
                     ImGui::SameLine(0.0f, 5.0f);
-                    if (FatakdaTheme::DrawArrowStepButton("##PlaylistNext", "Next", true, false, 1, FatakdaTheme::kCobaltBlue, 58.0f, 22.0f)) {
+                    if (FatakdaTheme::DrawArrowStepButton("##PlaylistNext", "Next", true, false, 1, FatakdaTheme::kCobaltBlue, 52.0f, 22.0f)) {
                         std::string targetName;
                         if (presetPlaylist.stepNext(presetManager, targetName)) {
                             applyPresetByName(targetName, nowTime, "Cue:");
@@ -2554,12 +2988,12 @@ int main(int argc, char** argv) {
                     }
                     ImGui::EndDisabled();
 
-                    ImGui::SameLine(0.0f, 8.0f);
+                    ImGui::SameLine(0.0f, 6.0f);
                     const bool autoOn = presetPlaylist.isAutoCycleEnabled();
                     ImGui::BeginDisabled(validQueueCount == 0 && !autoOn);
                     if (FatakdaTheme::DrawColoredButton(autoOn ? "Auto Cycle: ON###PlaylistAuto" : "Auto Cycle: OFF###PlaylistAuto",
                                                         autoOn ? FatakdaTheme::kEmeraldGreen : FatakdaTheme::kCobaltBlue,
-                                                        128.0f, 22.0f)) {
+                                                        114.0f, 22.0f)) {
                         std::string initialName;
                         bool hasValid = false;
                         presetPlaylist.setAutoCycleEnabled(!autoOn, presetManager, initialName, hasValid);
@@ -2572,54 +3006,115 @@ int main(int argc, char** argv) {
                         ImGui::SetTooltip("Add at least one existing preset to the cue queue first");
                     }
 
-                    ImGui::SameLine(0.0f, 6.0f);
+                    ImGui::SameLine(0.0f, 5.0f);
                     const bool shuffleOn = presetPlaylist.state().shuffle;
                     if (FatakdaTheme::DrawColoredButton(shuffleOn ? "Shuffle###PlaylistShuffle" : "In Order###PlaylistShuffle",
                                                         shuffleOn ? FatakdaTheme::kEmeraldGreen : FatakdaTheme::kCobaltBlue,
-                                                        82.0f, 22.0f)) {
+                                                        72.0f, 22.0f)) {
                         presetPlaylist.setShuffle(!shuffleOn);
                     }
 
-                    ImGui::SameLine(0.0f, 6.0f);
+                    ImGui::SameLine(0.0f, 5.0f);
                     const bool loopOn = presetPlaylist.state().loop;
                     if (FatakdaTheme::DrawColoredButton(loopOn ? "Loop: ON###PlaylistLoop" : "Loop: OFF###PlaylistLoop",
                                                         loopOn ? FatakdaTheme::kTealAccent : FatakdaTheme::kCobaltBlue,
-                                                        82.0f, 22.0f)) {
+                                                        74.0f, 22.0f)) {
                         presetPlaylist.setLoop(!loopOn);
                     }
 
-                    ImGui::SameLine(0.0f, 14.0f);
-                    ImGui::AlignTextToFramePadding();
-                    ImGui::TextColored(FatakdaTheme::kTextMuted, "Default MM:SS");
                     ImGui::SameLine(0.0f, 6.0f);
-                    float intervalVal = presetPlaylist.state().defaultIntervalSeconds;
-                    if (DrawDurationInputMMSS("##PlaylistInterval", 64.0f, intervalVal, false)) {
-                        presetPlaylist.setDefaultIntervalSeconds(intervalVal, true);
+                    ImGui::BeginDisabled(!tempoState.musicalClockActive);
+                    if (FatakdaTheme::DrawColoredButton(useMusicalPlaylist ? "Bars.Beats###PlaylistUnit" : "MM:SS###PlaylistUnit",
+                                                        useMusicalPlaylist ? FatakdaTheme::kEmeraldGreen : FatakdaTheme::kCobaltBlue,
+                                                        84.0f, 22.0f)) {
+                        PlaylistTimingMode nextMode = (presetPlaylist.timingMode() == PlaylistTimingMode::BarsBeats)
+                            ? PlaylistTimingMode::Seconds
+                            : PlaylistTimingMode::BarsBeats;
+                        presetPlaylist.setTimingMode(nextMode, true);
                     }
-                    if (ImGui::IsItemHovered()) {
-                        ImGui::SetTooltip("Default timer in MM:SS (e.g. 01:30 or 45); Enter or click away to apply");
-                    }
-
-                    static constexpr float kQuickIntervals[] = { 5.0f, 10.0f, 15.0f, 30.0f, 60.0f, 120.0f };
-                    static constexpr const char* kQuickLabels[] = { "00:05", "00:10", "00:15", "00:30", "01:00", "02:00" };
-                    for (int q = 0; q < 6; ++q) {
-                        ImGui::SameLine(0.0f, 4.0f);
-                        ImGui::PushID(q);
-                        bool isMatch = std::fabs(presetPlaylist.state().defaultIntervalSeconds - kQuickIntervals[q]) < 0.05f;
-                        if (FatakdaTheme::DrawColoredButton(kQuickLabels[q],
-                                                            isMatch ? FatakdaTheme::kTealAccent : FatakdaTheme::kCanvasOnyx,
-                                                            46.0f, 22.0f)) {
-                            presetPlaylist.setDefaultIntervalSeconds(kQuickIntervals[q], true);
+                    ImGui::EndDisabled();
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                        if (!tempoState.musicalClockActive) {
+                            ImGui::SetTooltip("Switch Tempo Source to Manual, Link, or MIDI Clock to use Bars.Beats timing");
+                        } else {
+                            ImGui::SetTooltip(useMusicalPlaylist
+                                                  ? "Playlist timing: Bars.Beats (synced to %d/%d; click for MM:SS)"
+                                                  : "Playlist timing: MM:SS (click to switch to Bars.Beats)",
+                                              tempoState.timeSig.numerator, tempoState.timeSig.denominator);
                         }
-                        ImGui::PopID();
                     }
 
-                    ImGui::SameLine(0.0f, 8.0f);
+                    ImGui::SameLine(0.0f, 10.0f);
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextColored(FatakdaTheme::kTextMuted, "Default");
+                    ImGui::SameLine(0.0f, 5.0f);
+                    if (useMusicalPlaylist) {
+                        int defBars = presetPlaylist.state().defaultIntervalBars;
+                        int defBeats = presetPlaylist.state().defaultIntervalBeats;
+                        if (DrawDurationInputBarsBeats("##PlaylistIntervalBars", 60.0f, activeBeatsPerBar, defBars, defBeats, false)) {
+                            presetPlaylist.setDefaultIntervalBarsBeats(defBars, defBeats, activeBeatsPerBar, true);
+                        }
+                        if (ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip("Default duration in Bars.Beats (e.g. 4.0 = 4 bars, 2.2 = 2 bars + 2 beats)");
+                        }
+
+                        static constexpr int kQuickBars[] = { 1, 2, 4, 8, 16, 32 };
+                        static constexpr const char* kQuickBarLabels[] = { "1.0", "2.0", "4.0", "8.0", "16.0", "32.0" };
+                        int curBars = defBars;
+                        int curBeats = defBeats;
+                        PresetPlaylist::normalizeBarsBeats(curBars, curBeats, activeBeatsPerBar);
+                        for (int q = 0; q < 6; ++q) {
+                            ImGui::SameLine(0.0f, 4.0f);
+                            ImGui::PushID(q);
+                            bool isMatch = (curBars == kQuickBars[q] && curBeats == 0);
+                            if (FatakdaTheme::DrawColoredButton(kQuickBarLabels[q],
+                                                                isMatch ? FatakdaTheme::kTealAccent : FatakdaTheme::kCanvasOnyx,
+                                                                44.0f, 22.0f)) {
+                                presetPlaylist.setDefaultIntervalBarsBeats(kQuickBars[q], 0, activeBeatsPerBar, true);
+                            }
+                            if (ImGui::IsItemHovered()) {
+                                ImGui::SetTooltip("Set default cue duration to %d bar%s",
+                                                  kQuickBars[q], kQuickBars[q] == 1 ? "" : "s");
+                            }
+                            ImGui::PopID();
+                        }
+                    } else {
+                        float intervalVal = presetPlaylist.state().defaultIntervalSeconds;
+                        if (DrawDurationInputMMSS("##PlaylistInterval", 60.0f, intervalVal, false)) {
+                            presetPlaylist.setDefaultIntervalSeconds(intervalVal, true);
+                        }
+                        if (ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip("Default timer in MM:SS (e.g. 01:30 or 45); Enter or click away to apply");
+                        }
+
+                        static constexpr float kQuickIntervals[] = { 5.0f, 10.0f, 15.0f, 30.0f, 60.0f, 120.0f };
+                        static constexpr const char* kQuickLabels[] = { "00:05", "00:10", "00:15", "00:30", "01:00", "02:00" };
+                        for (int q = 0; q < 6; ++q) {
+                            ImGui::SameLine(0.0f, 4.0f);
+                            ImGui::PushID(q);
+                            bool isMatch = std::fabs(presetPlaylist.state().defaultIntervalSeconds - kQuickIntervals[q]) < 0.05f;
+                            if (FatakdaTheme::DrawColoredButton(kQuickLabels[q],
+                                                                isMatch ? FatakdaTheme::kTealAccent : FatakdaTheme::kCanvasOnyx,
+                                                                44.0f, 22.0f)) {
+                                presetPlaylist.setDefaultIntervalSeconds(kQuickIntervals[q], true);
+                            }
+                            ImGui::PopID();
+                        }
+                    }
+
+                    ImGui::SameLine(0.0f, 6.0f);
                     ImGui::BeginDisabled(queueItems.empty());
-                    if (FatakdaTheme::DrawColoredButton("Apply All##PlaylistApplyAll", FatakdaTheme::kCobaltBlue, 78.0f, 22.0f)) {
-                        presetPlaylist.applyDefaultDurationToAll();
-                        presetStatusMsg = "Set all cue timers to " +
-                            PresetPlaylist::formatDurationMMSS(static_cast<double>(presetPlaylist.state().defaultIntervalSeconds), true);
+                    if (FatakdaTheme::DrawColoredButton("Apply All##PlaylistApplyAll", FatakdaTheme::kCobaltBlue, 70.0f, 22.0f)) {
+                        presetPlaylist.applyDefaultDurationToAll(useMusicalPlaylist, activeBeatsPerBar);
+                        if (useMusicalPlaylist) {
+                            presetStatusMsg = "Set all cue lengths to " +
+                                PresetPlaylist::formatBarsBeats(presetPlaylist.state().defaultIntervalBars,
+                                                                presetPlaylist.state().defaultIntervalBeats,
+                                                                activeBeatsPerBar) + " bars";
+                        } else {
+                            presetStatusMsg = "Set all cue timers to " +
+                                PresetPlaylist::formatDurationMMSS(static_cast<double>(presetPlaylist.state().defaultIntervalSeconds), true);
+                        }
                         presetStatusUntil = nowTime + 3.0;
                     }
                     ImGui::EndDisabled();
@@ -2627,18 +3122,36 @@ int main(int argc, char** argv) {
                     // Progress bar along bottom of Transport Inset
                     if (presetPlaylist.isAutoCycleEnabled()) {
                         char progBuf[128];
-                        std::string remStr = PresetPlaylist::formatCountdownMMSS(presetPlaylist.remainingSeconds());
-                        std::string durStr = PresetPlaylist::formatDurationMMSS(presetPlaylist.activeDurationSeconds(), true);
-                        if (activeCueIdx >= 0 && activeCueIdx < static_cast<int>(queueItems.size())) {
-                            std::snprintf(progBuf, sizeof(progBuf), "%s  -  %s / %s remaining",
-                                          queueItems[static_cast<size_t>(activeCueIdx)].presetName.c_str(),
-                                          remStr.c_str(),
-                                          durStr.c_str());
+                        if (useMusicalPlaylist) {
+                            int durBars = 4, durBeats = 0;
+                            presetPlaylist.activeDurationBarsBeats(activeBeatsPerBar, durBars, durBeats);
+                            std::string remStr = PresetPlaylist::formatCountdownBarsBeats(
+                                presetPlaylist.remainingBeats(activeBeatsPerBar), activeBeatsPerBar);
+                            std::string durStr = PresetPlaylist::formatBarsBeats(durBars, durBeats, activeBeatsPerBar);
+                            if (activeCueIdx >= 0 && activeCueIdx < static_cast<int>(queueItems.size())) {
+                                std::snprintf(progBuf, sizeof(progBuf), "%s  -  %s / %s bars remaining",
+                                              queueItems[static_cast<size_t>(activeCueIdx)].presetName.c_str(),
+                                              remStr.c_str(),
+                                              durStr.c_str());
+                            } else {
+                                std::snprintf(progBuf, sizeof(progBuf), "Next preset in %s / %s bars",
+                                              remStr.c_str(), durStr.c_str());
+                            }
                         } else {
-                            std::snprintf(progBuf, sizeof(progBuf), "Next preset in %s / %s", remStr.c_str(), durStr.c_str());
+                            std::string remStr = PresetPlaylist::formatCountdownMMSS(presetPlaylist.remainingSeconds());
+                            std::string durStr = PresetPlaylist::formatDurationMMSS(presetPlaylist.activeDurationSeconds(), true);
+                            if (activeCueIdx >= 0 && activeCueIdx < static_cast<int>(queueItems.size())) {
+                                std::snprintf(progBuf, sizeof(progBuf), "%s  -  %s / %s remaining",
+                                              queueItems[static_cast<size_t>(activeCueIdx)].presetName.c_str(),
+                                              remStr.c_str(),
+                                              durStr.c_str());
+                            } else {
+                                std::snprintf(progBuf, sizeof(progBuf), "Next preset in %s / %s", remStr.c_str(), durStr.c_str());
+                            }
                         }
                         ImGui::PushStyleColor(ImGuiCol_PlotHistogram, FatakdaTheme::kEmeraldGreen);
-                        ImGui::ProgressBar(presetPlaylist.progressNormalized(), ImVec2(-1.0f, 18.0f), progBuf);
+                        ImGui::ProgressBar(presetPlaylist.progressNormalized(useMusicalPlaylist, activeBeatsPerBar),
+                                           ImVec2(-1.0f, 18.0f), progBuf);
                         ImGui::PopStyleColor();
                     } else {
                         ImGui::ProgressBar(0.0f, ImVec2(-1.0f, 18.0f),
@@ -2731,7 +3244,14 @@ int main(int argc, char** argv) {
             // Right Card: Playlist Cues Queue
             if (FatakdaTheme::BeginCard("##PlaylistQueueCard", ImVec2(queueCardW, bottomPlH))) {
                 const float availW = ImGui::GetContentRegionAvail().x;
-                std::string queueTotal = PresetPlaylist::formatDurationMMSS(presetPlaylist.totalDurationSeconds(), false);
+                std::string queueTotal;
+                if (useMusicalPlaylist) {
+                    const int totalB = presetPlaylist.totalDurationBeats(activeBeatsPerBar);
+                    queueTotal = std::to_string(totalB / activeBeatsPerBar) + "." +
+                                 std::to_string(totalB % activeBeatsPerBar) + " bars";
+                } else {
+                    queueTotal = PresetPlaylist::formatDurationMMSS(presetPlaylist.totalDurationSeconds(), false);
+                }
 
                 ImGui::PushFont(nullptr, style.FontSizeBase * 1.15f);
                 ImGui::AlignTextToFramePadding();
@@ -2763,7 +3283,9 @@ int main(int argc, char** argv) {
                                                   ImGuiWindowFlags_None)) {
                     if (queueItems.empty()) {
                         ImGui::TextColored(FatakdaTheme::kTextMuted,
-                                           "Queue is empty.\n\nClick '+' next to any preset on the left (or '+ Current') to add cues.\nEach cue has an editable MM:SS timer.");
+                                           useMusicalPlaylist
+                                               ? "Queue is empty.\n\nClick '+' next to any preset on the left (or '+ Current') to add cues.\nEach cue has an editable Bars.Beats timer."
+                                               : "Queue is empty.\n\nClick '+' next to any preset on the left (or '+ Current') to add cues.\nEach cue has an editable MM:SS timer.");
                     } else {
                         int pendingMoveIdx = -1;
                         int pendingMoveDelta = 0;
@@ -2803,7 +3325,9 @@ int main(int argc, char** argv) {
                             ImGui::PopStyleVar();
                             ImGui::EndDisabled();
 
-                            std::string cueDurFormatted = PresetPlaylist::formatDurationMMSS(static_cast<double>(cue.durationSeconds), true);
+                            std::string cueDurFormatted = useMusicalPlaylist
+                                ? (PresetPlaylist::formatBarsBeats(cue.durationBars, cue.durationBeats, activeBeatsPerBar) + " bars")
+                                : PresetPlaylist::formatDurationMMSS(static_cast<double>(cue.durationSeconds), true);
                             if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
                                 if (valid) {
                                     ImGui::SetTooltip("Click to load preset '%s' (timer: %s)",
@@ -2814,13 +3338,25 @@ int main(int argc, char** argv) {
                             }
 
                             ImGui::SameLine(0.0f, 4.0f);
-                            float cueDurVal = cue.durationSeconds;
-                            if (DrawDurationInputMMSS("##CueDur", kCueDurW, cueDurVal, isCueActive)) {
-                                presetPlaylist.setItemDuration(static_cast<int>(i), cueDurVal, true);
-                            }
-                            if (ImGui::IsItemHovered()) {
-                                ImGui::SetTooltip("Timer for '%s': %s (MM:SS + Enter)",
-                                                  cue.presetName.c_str(), cueDurFormatted.c_str());
+                            if (useMusicalPlaylist) {
+                                int cueBars = cue.durationBars;
+                                int cueBeats = cue.durationBeats;
+                                if (DrawDurationInputBarsBeats("##CueDurBars", kCueDurW, activeBeatsPerBar, cueBars, cueBeats, isCueActive)) {
+                                    presetPlaylist.setItemBarsBeats(static_cast<int>(i), cueBars, cueBeats, activeBeatsPerBar, true);
+                                }
+                                if (ImGui::IsItemHovered()) {
+                                    ImGui::SetTooltip("Length for '%s': %s (Bars.Beats + Enter)",
+                                                      cue.presetName.c_str(), cueDurFormatted.c_str());
+                                }
+                            } else {
+                                float cueDurVal = cue.durationSeconds;
+                                if (DrawDurationInputMMSS("##CueDur", kCueDurW, cueDurVal, isCueActive)) {
+                                    presetPlaylist.setItemDuration(static_cast<int>(i), cueDurVal, true);
+                                }
+                                if (ImGui::IsItemHovered()) {
+                                    ImGui::SetTooltip("Timer for '%s': %s (MM:SS + Enter)",
+                                                      cue.presetName.c_str(), cueDurFormatted.c_str());
+                                }
                             }
 
                             ImGui::SameLine(0.0f, 4.0f);
@@ -2904,6 +3440,491 @@ int main(int argc, char** argv) {
                 }
                 ImGui::EndPopup();
             }
+        } else {
+            // Record Tab (activeMainTab == 2): H.264 + AAC .mp4 Recorder
+            const ImVec2 tabAvail = ImGui::GetContentRegionAvail();
+            constexpr float kMinRecW = 960.0f;
+            constexpr float kMinRecH = 626.0f;
+            const bool needRecScroll = (tabAvail.x < kMinRecW - 1.0f || tabAvail.y < kMinRecH - 1.0f);
+            ImGuiWindowFlags recBodyFlags = needRecScroll
+                ? ImGuiWindowFlags_HorizontalScrollbar
+                : (ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+
+            if (ImGui::BeginChild("##RecordTabBody", tabAvail, ImGuiChildFlags_None, recBodyFlags)) {
+                const float contentW = std::max(kMinRecW, tabAvail.x);
+                const float contentH = std::max(kMinRecH, tabAvail.y);
+                constexpr float kGap = 8.0f;
+                const float leftColW = std::floor((contentW - kGap) * 0.56f);
+                const float rightColW = contentW - kGap - leftColW;
+
+                int curVisW = 0, curVisH = 0;
+                glfwGetFramebufferSize(visualWindow, &curVisW, &curVisH);
+                int plannedRecW = 0, plannedRecH = 0;
+                MediaRecorder::resolveRecordingSize(recParams.resolutionMode,
+                                                    curVisW, curVisH,
+                                                    lastValidVisualW, lastValidVisualH,
+                                                    plannedRecW, plannedRecH);
+                const int targetFps = recStats.isRecording
+                    ? recStats.targetFps
+                    : MediaRecorder::targetFpsForMode(recParams.fpsMode);
+                const int displayW = recStats.isRecording ? recStats.width : plannedRecW;
+                const int displayH = recStats.isRecording ? recStats.height : plannedRecH;
+                const double nativeSR = audioEngine.getSampleRate();
+                const int aacTargetSR = (std::fabs(nativeSR - 44100.0) < 100.0 ||
+                                         std::fabs(nativeSR - 88200.0) < 200.0)
+                    ? 44100
+                    : 48000;
+                const bool audioRunning = audioEngine.isRunning();
+                const std::string defaultDirStr = PlatformPaths::defaultRecordingsDir().string();
+                const std::string resolvedOutDir = recParams.outputDir.empty() ? defaultDirStr : recParams.outputDir;
+                const bool recLocked = recStats.isRecording || recStats.isFinalizing;
+
+                // =========================================================
+                // LEFT COLUMN: Program Monitor & Audio Meter + Transport
+                // =========================================================
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+                if (ImGui::BeginChild("##RecLeftColumn", ImVec2(leftColW, contentH), ImGuiChildFlags_None,
+                                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+                    const float previewCardH = std::floor((contentH - kGap) * 0.655f);
+                    const float transportCardH = contentH - kGap - previewCardH;
+
+                    // 1. Program Monitor & Full-Spectrum Audio Level Strip
+                    if (FatakdaTheme::BeginCard("##RecPreviewCard", ImVec2(leftColW, previewCardH))) {
+                        const float cardAvailW = ImGui::GetContentRegionAvail().x;
+
+                        ImGui::PushFont(nullptr, style.FontSizeBase * 1.12f);
+                        ImGui::TextColored(FatakdaTheme::kTextPrimary, "Program Monitor");
+                        ImGui::PopFont();
+
+                        char specSummary[128];
+                        std::snprintf(specSummary, sizeof(specSummary), "%dx%d @ %dfps | .mp4 (H.264 + %s)",
+                                      displayW, displayH, targetFps,
+                                      (recStats.isRecording ? recStats.audioActive : recParams.recordAudio) ? "AAC" : "Video Only");
+                        const float specW = ImGui::CalcTextSize(specSummary).x;
+                        if (cardAvailW > specW + 150.0f) {
+                            ImGui::SameLine(cardAvailW - specW);
+                        } else {
+                            ImGui::SameLine(0.0f, 10.0f);
+                        }
+                        ImGui::TextColored(recStats.isRecording ? FatakdaTheme::kCrimsonRed : FatakdaTheme::kTealAccent,
+                                           "%s", specSummary);
+
+                        constexpr float kAudioStripH = 74.0f;
+                        const float monitorH = std::max(140.0f, ImGui::GetContentRegionAvail().y - kAudioStripH - 4.0f);
+                        if (FatakdaTheme::BeginInsetPanel("##RecMonitorInset", ImVec2(cardAvailW, monitorH))) {
+                            const ImVec2 boxPos = ImGui::GetCursorScreenPos();
+                            const ImVec2 boxSz = ImGui::GetContentRegionAvail();
+                            ImDrawList* dl = ImGui::GetWindowDrawList();
+                            dl->AddRectFilled(boxPos, ImVec2(boxPos.x + boxSz.x, boxPos.y + boxSz.y),
+                                              FatakdaTheme::kColOnyxU32, 6.0f);
+
+                            if (previewHasSignal && controlPreviewTex != 0 && controlPreviewW > 0 && controlPreviewH > 0) {
+                                const float pad = 6.0f;
+                                const float innerW = std::max(8.0f, boxSz.x - pad * 2.0f);
+                                const float innerH = std::max(8.0f, boxSz.y - pad * 2.0f);
+                                const float srcAspect = static_cast<float>(controlPreviewW) / static_cast<float>(controlPreviewH);
+                                float drawW = innerW;
+                                float drawH = drawW / srcAspect;
+                                if (drawH > innerH) {
+                                    drawH = innerH;
+                                    drawW = drawH * srcAspect;
+                                }
+                                ImVec2 imgMin(boxPos.x + (boxSz.x - drawW) * 0.5f, boxPos.y + (boxSz.y - drawH) * 0.5f);
+                                ImVec2 imgMax(imgMin.x + drawW, imgMin.y + drawH);
+                                dl->AddImageRounded(static_cast<ImTextureID>(controlPreviewTex),
+                                                    imgMin, imgMax, ImVec2(0.0f, 1.0f), ImVec2(1.0f, 0.0f),
+                                                    IM_COL32_WHITE, 4.0f);
+                            } else {
+                                const char* lbl = "Visualizer Preview";
+                                ImGui::PushFont(nullptr, style.FontSizeBase * 1.15f);
+                                ImVec2 tSz = ImGui::CalcTextSize(lbl);
+                                dl->AddText(ImVec2(boxPos.x + (boxSz.x - tSz.x) * 0.5f, boxPos.y + (boxSz.y - tSz.y) * 0.5f),
+                                            IM_COL32(235, 240, 238, 175), lbl);
+                                ImGui::PopFont();
+                            }
+
+                            if (recStats.isRecording) {
+                                const ImVec2 badgeMin(boxPos.x + 10.0f, boxPos.y + 10.0f);
+                                const ImVec2 badgeMax(boxPos.x + 68.0f, boxPos.y + 30.0f);
+                                dl->AddRectFilled(badgeMin, badgeMax,
+                                                  ImGui::ColorConvertFloat4ToU32(FatakdaTheme::kCrimsonRed), 4.0f);
+                                dl->AddCircleFilled(ImVec2(badgeMin.x + 11.0f, badgeMin.y + 10.0f), 4.0f, FatakdaTheme::kColWhiteU32);
+                                dl->AddText(ImVec2(badgeMin.x + 20.0f, badgeMin.y + 3.0f), FatakdaTheme::kColWhiteU32, "REC");
+                            }
+                            ImGui::Dummy(boxSz);
+                        }
+                        FatakdaTheme::EndInsetPanel();
+
+                        // Full-Spectrum Audio Level Strip (Pre-LPF)
+                        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 4.0f);
+                        if (FatakdaTheme::BeginInsetPanel("##RecAudioMeterInset", ImVec2(cardAvailW, 0.0f))) {
+                            const float meterAvailW = ImGui::GetContentRegionAvail().x;
+                            const char* meterHeader = "Full-Spectrum Live Input";
+                            ImGui::TextColored(FatakdaTheme::kTextPrimary, "%s", meterHeader);
+
+                            const char* statusTag = !recParams.recordAudio
+                                ? "Audio Disabled (Video Only)"
+                                : (!audioRunning ? "Audio Device Stopped" : (audioEngine.isFilterEnabled() ? "Pre-LPF Bypassed (Full Range)" : "Full Range Active"));
+                            const ImVec4 statusCol = !recParams.recordAudio
+                                ? FatakdaTheme::kTextMuted
+                                : (!audioRunning ? FatakdaTheme::kAmberGold : FatakdaTheme::kEmeraldGreen);
+                            const float tagW = ImGui::CalcTextSize(statusTag).x;
+                            if (meterAvailW > tagW + 170.0f) {
+                                ImGui::SameLine(meterAvailW - tagW);
+                            } else {
+                                ImGui::SameLine(0.0f, 8.0f);
+                            }
+                            ImGui::PushFont(nullptr, style.FontSizeBase * 0.85f);
+                            ImGui::TextColored(statusCol, "%s", statusTag);
+                            ImGui::PopFont();
+
+                            // Horizontal RMS + Peak bar
+                            constexpr float barH = 12.0f;
+                            ImVec2 barPos = ImGui::GetCursorScreenPos();
+                            ImDrawList* dl = ImGui::GetWindowDrawList();
+                            dl->AddRectFilled(barPos, ImVec2(barPos.x + meterAvailW, barPos.y + barH),
+                                              FatakdaTheme::kColOnyxU32, 3.0f);
+                            const float normRms = std::clamp(smoothedRawRms * 1.4f, 0.0f, 1.0f);
+                            const float normPeak = std::clamp(rawPeakHold, 0.0f, 1.0f);
+                            if (recParams.recordAudio && audioRunning && normRms > 0.004f) {
+                                const float fillW = (meterAvailW - 2.0f) * normRms;
+                                const ImU32 fillCol = (normRms > 0.88f)
+                                    ? ImGui::ColorConvertFloat4ToU32(FatakdaTheme::kCrimsonRed)
+                                    : (normRms > 0.65f ? FatakdaTheme::kColAmberU32 : FatakdaTheme::kColEmeraldU32);
+                                dl->AddRectFilled(ImVec2(barPos.x + 1.0f, barPos.y + 1.0f),
+                                                  ImVec2(barPos.x + 1.0f + fillW, barPos.y + barH - 1.0f),
+                                                  fillCol, 2.0f);
+                            }
+                            if (recParams.recordAudio && audioRunning && normPeak > 0.01f) {
+                                const float px = barPos.x + 1.0f + (meterAvailW - 3.0f) * normPeak;
+                                dl->AddLine(ImVec2(px, barPos.y + 1.0f), ImVec2(px, barPos.y + barH - 1.0f),
+                                            FatakdaTheme::kColWhiteU32, 2.0f);
+                            }
+                            ImGui::Dummy(ImVec2(meterAvailW, barH));
+
+                            const std::string devName = audioRunning ? audioEngine.getCurrentDeviceName() : "No active input stream";
+                            ImGui::PushFont(nullptr, style.FontSizeBase * 0.82f);
+                            if (std::fabs(nativeSR - static_cast<double>(aacTargetSR)) >= 1.0) {
+                                ImGui::TextColored(FatakdaTheme::kTextMuted, "%s | %.0f Hz -> %d Hz AAC",
+                                                   devName.c_str(), nativeSR, aacTargetSR);
+                            } else {
+                                ImGui::TextColored(FatakdaTheme::kTextMuted, "%s | %d Hz AAC Stereo",
+                                                   devName.c_str(), aacTargetSR);
+                            }
+                            ImGui::PopFont();
+                        }
+                        FatakdaTheme::EndInsetPanel();
+                    }
+                    FatakdaTheme::EndCard();
+
+                    // 2. Transport & Live Recording Telemetry
+                    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + kGap);
+                    if (FatakdaTheme::BeginCard("##RecTransportCard", ImVec2(leftColW, transportCardH))) {
+                        const float transW = ImGui::GetContentRegionAvail().x;
+                        const bool hasCompleted = !recStats.lastCompletedPath.empty();
+
+                        ImGui::BeginDisabled(recStats.isFinalizing);
+                        if (!recStats.isRecording) {
+                            if (FatakdaTheme::DrawColoredButton("Start Recording###RecStartStop",
+                                                                FatakdaTheme::kEmeraldGreen, 176.0f, 30.0f)) {
+                                pendingRecStart = true;
+                            }
+                        } else {
+                            if (FatakdaTheme::DrawColoredButton("Stop Recording###RecStartStop",
+                                                                FatakdaTheme::kCrimsonRed, 176.0f, 30.0f)) {
+                                pendingRecStop = true;
+                            }
+                        }
+                        ImGui::EndDisabled();
+
+                        ImGui::SameLine(0.0f, 8.0f);
+                        ImGui::BeginDisabled(!hasCompleted || recStats.isRecording);
+                        if (FatakdaTheme::DrawColoredButton("Reveal File###RecReveal",
+                                                            FatakdaTheme::kCobaltBlue, 128.0f, 30.0f)) {
+                            WindowMonitor::revealFileInFinder(recStats.lastCompletedPath);
+                        }
+                        ImGui::EndDisabled();
+                        if (hasCompleted && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                            ImGui::SetTooltip("Show in Finder: %s", recStats.lastCompletedPath.c_str());
+                        }
+
+                        const char* recBadgeTxt = recStats.isFinalizing
+                            ? "FINALIZING..."
+                            : (recStats.isRecording ? "RECORDING" : "STANDBY");
+                        const ImVec4 recBadgeCol = recStats.isFinalizing
+                            ? FatakdaTheme::kAmberGold
+                            : (recStats.isRecording ? FatakdaTheme::kCrimsonRed : FatakdaTheme::kTextMuted);
+                        const float rbW = ImGui::CalcTextSize(recBadgeTxt).x;
+                        if (transW > rbW + 330.0f) {
+                            ImGui::SameLine(transW - rbW);
+                        } else {
+                            ImGui::SameLine(0.0f, 10.0f);
+                        }
+                        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 6.0f);
+                        ImGui::TextColored(recBadgeCol, "%s", recBadgeTxt);
+
+                        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 6.0f);
+                        constexpr float kTileGap = 6.0f;
+                        const float tileW = std::floor((transW - kTileGap * 3.0f) / 4.0f);
+                        constexpr float kTileH = 68.0f;
+
+                        // Tile 1: Elapsed Timecode
+                        if (FatakdaTheme::BeginInsetPanel("##RecTileTime", ImVec2(tileW, kTileH))) {
+                            ImGui::PushFont(nullptr, style.FontSizeBase * 0.82f);
+                            ImGui::TextColored(FatakdaTheme::kTextMuted, "Duration");
+                            ImGui::PopFont();
+                            const int totalSec = static_cast<int>(std::floor(std::max(0.0, recStats.elapsedSeconds)));
+                            const int hrs = totalSec / 3600;
+                            const int mins = (totalSec % 3600) / 60;
+                            const int secs = totalSec % 60;
+                            ImGui::PushFont(nullptr, style.FontSizeBase * 1.28f);
+                            ImGui::TextColored(recStats.isRecording ? FatakdaTheme::kTextPrimary : FatakdaTheme::kTextMuted,
+                                               "%02d:%02d:%02d", hrs, mins, secs);
+                            ImGui::PopFont();
+                        }
+                        FatakdaTheme::EndInsetPanel();
+
+                        ImGui::SameLine(0.0f, kTileGap);
+                        // Tile 2: Video Frames
+                        if (FatakdaTheme::BeginInsetPanel("##RecTileFrames", ImVec2(tileW, kTileH))) {
+                            ImGui::PushFont(nullptr, style.FontSizeBase * 0.82f);
+                            ImGui::TextColored(FatakdaTheme::kTextMuted, "Video Frames");
+                            ImGui::PopFont();
+                            ImGui::TextColored(FatakdaTheme::kTextPrimary, "%llu",
+                                               static_cast<unsigned long long>(recStats.writtenFrames));
+                            ImGui::PushFont(nullptr, style.FontSizeBase * 0.80f);
+                            ImGui::TextColored(recStats.droppedFrames > 0 ? FatakdaTheme::kAmberGold : FatakdaTheme::kTextMuted,
+                                               "Dropped: %llu", static_cast<unsigned long long>(recStats.droppedFrames));
+                            ImGui::PopFont();
+                        }
+                        FatakdaTheme::EndInsetPanel();
+
+                        ImGui::SameLine(0.0f, kTileGap);
+                        // Tile 3: Audio Stream
+                        if (FatakdaTheme::BeginInsetPanel("##RecTileAudio", ImVec2(tileW, kTileH))) {
+                            ImGui::PushFont(nullptr, style.FontSizeBase * 0.82f);
+                            ImGui::TextColored(FatakdaTheme::kTextMuted, "Audio (AAC)");
+                            ImGui::PopFont();
+                            const bool aOn = recStats.isRecording ? recStats.audioActive : recParams.recordAudio;
+                            ImGui::TextColored(aOn ? FatakdaTheme::kEmeraldGreen : FatakdaTheme::kTextMuted,
+                                               aOn ? "%d Hz" : "Muted", aacTargetSR);
+                            const uint64_t aDrop = audioEngine.getRecordingAudioDroppedFrames();
+                            ImGui::PushFont(nullptr, style.FontSizeBase * 0.80f);
+                            ImGui::TextColored(aDrop > 0 ? FatakdaTheme::kAmberGold : FatakdaTheme::kTextMuted,
+                                               "A-Drop: %llu", static_cast<unsigned long long>(aDrop));
+                            ImGui::PopFont();
+                        }
+                        FatakdaTheme::EndInsetPanel();
+
+                        ImGui::SameLine(0.0f, kTileGap);
+                        // Tile 4: File Size
+                        if (FatakdaTheme::BeginInsetPanel("##RecTileSize", ImVec2(tileW, kTileH))) {
+                            ImGui::PushFont(nullptr, style.FontSizeBase * 0.82f);
+                            ImGui::TextColored(FatakdaTheme::kTextMuted, "File Size");
+                            ImGui::PopFont();
+                            const double mb = static_cast<double>(recStats.fileBytes) / (1024.0 * 1024.0);
+                            if (mb >= 1.0 || recStats.fileBytes == 0) {
+                                ImGui::TextColored(FatakdaTheme::kTextPrimary, "%.1f MB", mb);
+                            } else {
+                                const double kb = static_cast<double>(recStats.fileBytes) / 1024.0;
+                                ImGui::TextColored(FatakdaTheme::kTextPrimary, "%.0f KB", kb);
+                            }
+                            ImGui::PushFont(nullptr, style.FontSizeBase * 0.80f);
+                            ImGui::TextColored(FatakdaTheme::kTextMuted, "MP4 Container");
+                            ImGui::PopFont();
+                        }
+                        FatakdaTheme::EndInsetPanel();
+
+                        // Status / File Path line
+                        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 4.0f);
+                        if (recStats.isRecording && !recStats.currentFilePath.empty()) {
+                            std::string fname = std::filesystem::path(recStats.currentFilePath).filename().string();
+                            ImGui::TextColored(FatakdaTheme::kTextPrimary, "Writing: %s", fname.c_str());
+                            if (ImGui::IsItemHovered()) {
+                                ImGui::SetTooltip("%s", recStats.currentFilePath.c_str());
+                            }
+                        } else if (!recStats.lastError.empty()) {
+                            ImGui::TextColored(FatakdaTheme::kCrimsonRed, "Error: %s", recStats.lastError.c_str());
+                        } else if (!recStats.lastCompletedPath.empty()) {
+                            std::string fname = std::filesystem::path(recStats.lastCompletedPath).filename().string();
+                            ImGui::TextColored(FatakdaTheme::kEmeraldGreen, "Saved: %s", fname.c_str());
+                            if (ImGui::IsItemHovered()) {
+                                ImGui::SetTooltip("%s", recStats.lastCompletedPath.c_str());
+                            }
+                        } else {
+                            ImGui::TextColored(FatakdaTheme::kTextMuted, "Ready to record .mp4 (H.264 video + AAC audio)");
+                        }
+                    }
+                    FatakdaTheme::EndCard();
+                }
+                ImGui::EndChild();
+                ImGui::PopStyleVar();
+
+                ImGui::SameLine(0.0f, kGap);
+
+                // =========================================================
+                // RIGHT COLUMN: Recording Preferences (Persisted Globally)
+                // =========================================================
+                if (FatakdaTheme::BeginCard("##RecSettingsCard", ImVec2(rightColW, contentH))) {
+                    const float setW = ImGui::GetContentRegionAvail().x;
+
+                    ImGui::PushFont(nullptr, style.FontSizeBase * 1.12f);
+                    ImGui::TextColored(FatakdaTheme::kTextPrimary, "Capture Settings");
+                    ImGui::PopFont();
+                    if (recLocked) {
+                        const char* lockTxt = "Locked during take";
+                        const float lw = ImGui::CalcTextSize(lockTxt).x;
+                        if (setW > lw + 150.0f) {
+                            ImGui::SameLine(setW - lw);
+                        } else {
+                            ImGui::SameLine(0.0f, 8.0f);
+                        }
+                        ImGui::TextColored(FatakdaTheme::kAmberGold, "%s", lockTxt);
+                    }
+
+                    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 4.0f);
+                    ImGui::BeginDisabled(recLocked);
+
+                    const float setRemH = std::max(480.0f, ImGui::GetContentRegionAvail().y - 22.0f);
+                    const float videoInsetH = std::max(216.0f, std::floor(setRemH * 0.405f));
+                    const float audioInsetH = std::max(132.0f, std::floor(setRemH * 0.245f));
+                    const float destInsetH = std::max(140.0f, setRemH - videoInsetH - audioInsetH - 12.0f);
+
+                    // Section 1: Format & Video
+                    if (FatakdaTheme::BeginInsetPanel("##RecVideoSetInset", ImVec2(setW, videoInsetH))) {
+                        ImGui::PushFont(nullptr, style.FontSizeBase * 1.04f);
+                        ImGui::TextColored(FatakdaTheme::kTextPrimary, "Format & Video");
+                        ImGui::PopFont();
+
+                        ImGui::TextColored(FatakdaTheme::kTealAccent, "Container: .mp4 (H.264 + AAC)");
+                        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 4.0f);
+
+                        ImGui::TextColored(FatakdaTheme::kTextMuted, "Resolution");
+                        ImGui::SetNextItemWidth(-1.0f);
+                        if (ImGui::Combo("##RecResMode", &recParams.resolutionMode,
+                                         MediaRecorder::resolutionLabels(), RecordingParams::kResolutionModeCount)) {
+                            audioSettingsMgr.saveNow(audioEngine, &tempoClock, &midiClockInput, &recParams);
+                        }
+                        ImGui::PushFont(nullptr, style.FontSizeBase * 0.80f);
+                        ImGui::TextColored(FatakdaTheme::kTextMuted, "Output size: %d x %d px", plannedRecW, plannedRecH);
+                        ImGui::PopFont();
+
+                        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 3.0f);
+                        ImGui::TextColored(FatakdaTheme::kTextMuted, "Frame Rate");
+                        ImGui::SetNextItemWidth(-1.0f);
+                        if (ImGui::Combo("##RecFpsMode", &recParams.fpsMode,
+                                         MediaRecorder::fpsLabels(), RecordingParams::kFpsModeCount)) {
+                            audioSettingsMgr.saveNow(audioEngine, &tempoClock, &midiClockInput, &recParams);
+                        }
+
+                        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 3.0f);
+                        ImGui::TextColored(FatakdaTheme::kTextMuted, "Bitrate Quality");
+                        ImGui::SetNextItemWidth(-1.0f);
+                        if (ImGui::Combo("##RecQualityMode", &recParams.qualityMode,
+                                         MediaRecorder::qualityLabels(), RecordingParams::kQualityModeCount)) {
+                            audioSettingsMgr.saveNow(audioEngine, &tempoClock, &midiClockInput, &recParams);
+                        }
+                    }
+                    FatakdaTheme::EndInsetPanel();
+
+                    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 6.0f);
+
+                    // Section 2: Audio Capture
+                    if (FatakdaTheme::BeginInsetPanel("##RecAudioSetInset", ImVec2(setW, audioInsetH))) {
+                        ImGui::PushFont(nullptr, style.FontSizeBase * 1.04f);
+                        ImGui::TextColored(FatakdaTheme::kTextPrimary, "Audio Capture (Full Spectrum)");
+                        ImGui::PopFont();
+
+                        if (FatakdaTheme::DrawColoredButton(
+                                recParams.recordAudio ? "Record Live Audio: ON###RecAudioToggle" : "Record Live Audio: OFF###RecAudioToggle",
+                                recParams.recordAudio ? FatakdaTheme::kEmeraldGreen : FatakdaTheme::kCobaltBlue,
+                                196.0f, 24.0f)) {
+                            recParams.recordAudio = !recParams.recordAudio;
+                            audioSettingsMgr.saveNow(audioEngine, &tempoClock, &midiClockInput, &recParams);
+                        }
+
+                        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 4.0f);
+                        ImGui::PushFont(nullptr, style.FontSizeBase * 0.84f);
+                        ImGui::TextWrapped("Captures stereo audio directly from your PortAudio input before the Low-Pass beat filter.");
+                        if (recParams.recordAudio && !audioRunning) {
+                            ImGui::TextColored(FatakdaTheme::kAmberGold,
+                                               "No active audio stream: select an input device in Controls tab.");
+                        } else if (recParams.recordAudio) {
+                            ImGui::TextColored(FatakdaTheme::kTextMuted,
+                                               "Encoder: AAC-LC Stereo @ %d Hz (192 kbps)", aacTargetSR);
+                        }
+                        ImGui::PopFont();
+                    }
+                    FatakdaTheme::EndInsetPanel();
+
+                    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 6.0f);
+
+                    // Section 3: Destination & Filename
+                    if (FatakdaTheme::BeginInsetPanel("##RecDestInset", ImVec2(setW, destInsetH))) {
+                        ImGui::PushFont(nullptr, style.FontSizeBase * 1.04f);
+                        ImGui::TextColored(FatakdaTheme::kTextPrimary, "Output File & Folder");
+                        ImGui::PopFont();
+
+                        ImGui::TextColored(FatakdaTheme::kTextMuted, "Filename Prefix");
+                        ImGui::SetNextItemWidth(-1.0f);
+                        if (ImGui::InputText("##RecPrefixInput", recPrefixBuf, sizeof(recPrefixBuf))) {
+                            recParams.filePrefix = recPrefixBuf;
+                            audioSettingsMgr.markDirty(nowTime);
+                        }
+                        if (ImGui::IsItemDeactivatedAfterEdit()) {
+                            std::string trimmed = recPrefixBuf;
+                            while (!trimmed.empty() && trimmed.front() == ' ') trimmed.erase(trimmed.begin());
+                            while (!trimmed.empty() && trimmed.back() == ' ') trimmed.pop_back();
+                            if (trimmed.empty()) trimmed = "Fatakda";
+                            recParams.filePrefix = trimmed;
+                            snprintf(recPrefixBuf, sizeof(recPrefixBuf), "%s", trimmed.c_str());
+                            audioSettingsMgr.saveNow(audioEngine, &tempoClock, &midiClockInput, &recParams);
+                        }
+
+                        ImGui::PushFont(nullptr, style.FontSizeBase * 0.80f);
+                        const std::string exPrefix = recParams.filePrefix.empty() ? "Fatakda" : recParams.filePrefix;
+                        ImGui::TextColored(FatakdaTheme::kTextMuted, "Example: %s_YYYY-MM-DD_HH-MM-SS.mp4", exPrefix.c_str());
+                        ImGui::PopFont();
+
+                        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 4.0f);
+                        ImGui::TextColored(FatakdaTheme::kTextMuted, "Save Folder");
+                        ImGui::PushFont(nullptr, style.FontSizeBase * 0.84f);
+                        ImGui::TextWrapped("%s", resolvedOutDir.c_str());
+                        if (ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip("%s", resolvedOutDir.c_str());
+                        }
+                        ImGui::PopFont();
+
+                        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 4.0f);
+                        if (FatakdaTheme::DrawColoredButton("Choose Folder...##RecPickDir",
+                                                            FatakdaTheme::kCobaltBlue, 140.0f, 23.0f)) {
+                            std::string picked = WindowMonitor::pickFolderDialog(resolvedOutDir);
+                            if (!picked.empty()) {
+                                recParams.outputDir = picked;
+                                audioSettingsMgr.saveNow(audioEngine, &tempoClock, &midiClockInput, &recParams);
+                            }
+                        }
+                        ImGui::SameLine(0.0f, 6.0f);
+                        ImGui::BeginDisabled(recParams.outputDir.empty());
+                        if (FatakdaTheme::DrawColoredButton("Use Default##RecResetDir",
+                                                            FatakdaTheme::kInsetDark, 108.0f, 23.0f)) {
+                            recParams.outputDir.clear();
+                            audioSettingsMgr.saveNow(audioEngine, &tempoClock, &midiClockInput, &recParams);
+                        }
+                        ImGui::EndDisabled();
+                    }
+                    FatakdaTheme::EndInsetPanel();
+
+                    ImGui::EndDisabled();
+
+                    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 4.0f);
+                    ImGui::PushFont(nullptr, style.FontSizeBase * 0.80f);
+                    ImGui::TextColored(FatakdaTheme::kTextMuted, "Preferences saved globally across restarts.");
+                    ImGui::PopFont();
+                }
+                FatakdaTheme::EndCard();
+            }
+            ImGui::EndChild();
         }
 
         ImGui::End();
@@ -2953,12 +3974,16 @@ int main(int argc, char** argv) {
     }
 
     // Cleanup
-    audioSettingsMgr.flushNow(audioEngine);
+    mediaRecorder.stop(audioEngine);
+    audioSettingsMgr.flushNow(audioEngine, &tempoClock, &midiClockInput, &recParams);
+    midiClockInput.cleanup();
+    linkSync.cleanup();
     audioEngine.cleanup();
     windowMonitor.detach();
     if (visualWindow) {
         glfwMakeContextCurrent(visualWindow);
     }
+    mediaRecorder.cleanup();
     previewCapturer.cleanup();
     videoOutput.cleanup();
     projectMLayer.cleanup();

@@ -462,7 +462,8 @@ void ProjectMLayer::update(float dt,
                            int masterBeatCount,
                            float syncedBpm,
                            bool doubleTimeFallback,
-                           const MilkdropParams& params) {
+                           const MilkdropParams& params,
+                           int beatsPerBar) {
     if (!m_pm) return;
     projectm_handle pm = static_cast<projectm_handle>(m_pm);
 
@@ -472,7 +473,7 @@ void ProjectMLayer::update(float dt,
         m_lastBeatSensitivity = clampedSens;
     }
 
-    const int intervalBeats = autoCycleBeatsForMode(params.autoCycleMode);
+    const int intervalBeats = autoCycleBeatsForMode(params.autoCycleMode, beatsPerBar);
     const MilkAutoCycleAction action = m_cycleScheduler.step(
         dt,
         beatTriggered,

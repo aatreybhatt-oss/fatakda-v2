@@ -17,6 +17,8 @@ CXXFLAGS := -std=c++17 -O2 -Wall \
             -Ivendor/imgui/backends \
             -Ivendor/btt \
             -Ivendor/projectm-install/include \
+            -isystem vendor/link/include \
+            -isystem vendor/link/modules/asio-standalone/include \
             -I$(SYPHON_INC_DIR) \
             -I/opt/homebrew/include
 
@@ -50,6 +52,7 @@ LDFLAGS := -Wl,-headerpad_max_install_names \
            -framework IOKit \
            -framework CoreAudio \
            -framework AudioToolbox \
+           -framework CoreMIDI \
            -framework Foundation \
            -framework AVFoundation \
            -framework CoreMedia \
@@ -60,6 +63,8 @@ LDFLAGS := -Wl,-headerpad_max_install_names \
 
 CPP_SRCS := src/main.cpp \
             src/AudioEngine.cpp \
+            src/LinkSync.cpp \
+            src/TempoClock.cpp \
             src/ProjectMLayer.cpp \
             src/VisualRenderer.cpp \
             vendor/imgui/imgui.cpp \
@@ -70,6 +75,8 @@ CPP_SRCS := src/main.cpp \
             vendor/imgui/backends/imgui_impl_opengl3.cpp
 
 MM_SRCS := src/MediaLayer.mm \
+           src/MediaRecorder.mm \
+           src/MidiClockInput.mm \
            src/SyphonOutput.mm \
            src/WindowUtils.mm
 

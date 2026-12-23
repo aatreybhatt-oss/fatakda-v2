@@ -14,7 +14,7 @@ struct MediaOverlayParams {
     float bounceDepth = 0.35f;   // Transient AD Envelope zoom bounce multiplier
     float rmsZoomFactor = 0.30f; // Scales smoothed RMS * audioRmsMod to media size
     float rmsSmoothing = 0.65f;  // [0.0, 1.0] dual-stage RMS smoothing for jitter-free zoom
-    int autoCycleMode = 2;       // 0: Manual, 1: 4 Beats, 2: 8 Beats, 3: 16 Beats, 4: 5s, 5: 10s
+    int autoCycleMode = 2;       // 0: Manual, 1: 1 Bar, 2: 2 Bars, 3: 4 Bars, 4: 5s, 5: 10s
     bool shuffle = false;
 };
 
@@ -39,7 +39,12 @@ public:
     void resetCycleCounters();
 
     // Advances animated GIFs / video frame textures and playlist auto-cycling synced to masterBeatCount
-    void update(float dt, bool beatTriggered, uint64_t masterBeatCount, const MediaOverlayParams& params);
+    void update(float dt,
+                bool beatTriggered,
+                uint64_t masterBeatCount,
+                const MediaOverlayParams& params,
+                int beatsPerBar = 4,
+                bool musicalClockActive = false);
 
     // Draws centered media over the visualizer canvas with OpenGL alpha blending
     void render(int canvasWidth,

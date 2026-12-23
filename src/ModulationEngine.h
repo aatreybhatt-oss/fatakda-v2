@@ -11,7 +11,7 @@
 class TransientADEnvelope {
 public:
     float attackTime = 0.012f;   // 12ms attack (fast punchy attack)
-    int decayBeatsChoice = 2;    // 0: 1/4 Beat, 1: 1/2 Beat, 2: 1 Beat (Default), 3: 2 Beats, 4: 4 Beats
+    int decayBeatsChoice = 2;    // 0: 1/4 Beat, 1: 1/2 Beat, 2: 1 Beat (Default), 3: 2 Beats, 4: 1 Bar
     int decayCurveMode = 0;      // 0: Exponential (musical RC decay), 1: Linear
 
     float value = 0.0f;          // Current output [0.0, 1.0]
@@ -23,13 +23,13 @@ public:
     float decaySpan = 0.5f;            // Remaining lockout duration when decay phase starts
     bool lastTriggerAccepted = false;  // True only on the frame an onset successfully triggered
 
-    float getDecayBeatsMultiplier() const {
+    float getDecayBeatsMultiplier(int beatsPerBar = 4) const {
         switch (decayBeatsChoice) {
             case 0: return 0.25f; // 1/4 Beat
             case 1: return 0.50f; // 1/2 Beat
             case 2: return 1.00f; // 1 Beat (Default per spec)
             case 3: return 2.00f; // 2 Beats
-            case 4: return 4.00f; // 4 Beats
+            case 4: return static_cast<float>(std::max(1, beatsPerBar)); // 1 Bar
             default: return 1.00f;
         }
     }
@@ -53,9 +53,13 @@ public:
         return true;
     }
 
-    void update(float dt, float bpm, bool doubleTimeFallback = false, bool rawOnsetDetected = false) {
+    void update(float dt,
+                float bpm,
+                bool doubleTimeFallback = false,
+                bool rawOnsetDetected = false,
+                int beatsPerBar = 4) {
         currentEffectiveBpm = ResolveModulationBpm(bpm, doubleTimeFallback);
-        currentDecayDuration = (60.0f / currentEffectiveBpm) * getDecayBeatsMultiplier();
+        currentDecayDuration = (60.0f / currentEffectiveBpm) * getDecayBeatsMultiplier(beatsPerBar);
         if (currentDecayDuration <= 0.01f) currentDecayDuration = 0.01f;
 
         lastTriggerAccepted = false;
@@ -125,34 +129,52 @@ private:
 class TempoSyncedLFO {
 public:
     int waveform = 0;           // 0: Sine (Bi-directional), 1: Triangle, 2: Saw Up, 3: Saw Down, 4: Square
-    int rateDivision = 2;       // 0: 1/4 Beat, 1: 1/2 Beat, 2: 1 Beat (Default), 3: 2 Beats, 4: 4 Beats / 1 Bar
+    int rateDivision = 2;       // 0: 1/4 Beat, 1: 1/2 Beat, 2: 1 Beat (Default), 3: 2 Beats, 4: 1 Bar
     float phase = 0.0f;         // [0, 2*pi)
     float value = 0.0f;         // Bi-directional output [-1.0, +1.0]
     float currentFrequency = 2.0f; // Hz
     float currentPeriod = 0.5f;    // seconds
     float currentEffectiveBpm = kDefaultFallbackBpm;
+    float displayQuarterBpm = kDefaultFallbackBpm;
 
-    float getRateMultiplier() const {
+    float getRateMultiplier(int beatsPerBar = 4) const {
         switch (rateDivision) {
             case 0: return 0.25f; // 1/4 Beat
             case 1: return 0.50f; // 1/2 Beat
             case 2: return 1.00f; // 1 Beat (Default)
             case 3: return 2.00f; // 2 Beats
-            case 4: return 4.00f; // 4 Beats / 1 Bar
+            case 4: return static_cast<float>(std::max(1, beatsPerBar)); // 1 Bar
             default: return 1.00f;
         }
     }
 
-    void update(float dt, float bpm, bool doubleTimeFallback = false) {
+    void update(float dt,
+                float bpm,
+                bool doubleTimeFallback = false,
+                int beatsPerBar = 4,
+                bool hasClockPhase = false,
+                double continuousBeat = 0.0,
+                float displayQuarterBpmOverride = 0.0f) {
         currentEffectiveBpm = ResolveModulationBpm(bpm, doubleTimeFallback);
+        displayQuarterBpm = (std::isfinite(displayQuarterBpmOverride) && displayQuarterBpmOverride >= 20.0f)
+            ? displayQuarterBpmOverride
+            : currentEffectiveBpm;
 
-        currentPeriod = (60.0f / currentEffectiveBpm) * getRateMultiplier();
+        const float mult = getRateMultiplier(beatsPerBar);
+        currentPeriod = (60.0f / currentEffectiveBpm) * mult;
         if (currentPeriod <= 0.005f) currentPeriod = 0.005f;
         currentFrequency = 1.0f / currentPeriod;
 
-        phase = std::fmod(phase + 2.0f * static_cast<float>(M_PI) * currentFrequency * dt, 2.0f * static_cast<float>(M_PI));
+        constexpr float kTwoPi = 2.0f * static_cast<float>(M_PI);
+        if (hasClockPhase) {
+            double cyc = std::fmod(continuousBeat / static_cast<double>(mult), 1.0);
+            if (cyc < 0.0) cyc += 1.0;
+            phase = static_cast<float>(cyc * static_cast<double>(kTwoPi));
+        } else {
+            phase = std::fmod(phase + kTwoPi * currentFrequency * dt, kTwoPi);
+        }
 
-        float normPhase = phase / (2.0f * static_cast<float>(M_PI)); // [0.0, 1.0)
+        float normPhase = phase / kTwoPi; // [0.0, 1.0)
 
         // All waveforms are strictly bi-directional: [-1.0, +1.0]
         switch (waveform) {
@@ -253,9 +275,17 @@ public:
         // All parameters default to source = 0 (None), so nothing is stuck!
     }
 
-    void update(float dt, float bpm, float rawRms, bool rawOnsetDetected, bool doubleTimeFallback = false) {
-        adEnvelope.update(dt, bpm, doubleTimeFallback, rawOnsetDetected);
-        tempoLFO.update(dt, bpm, doubleTimeFallback);
+    void update(float dt,
+                float bpm,
+                float rawRms,
+                bool rawOnsetDetected,
+                bool doubleTimeFallback = false,
+                int beatsPerBar = 4,
+                bool hasClockPhase = false,
+                double continuousBeat = 0.0,
+                float displayQuarterBpm = 0.0f) {
+        adEnvelope.update(dt, bpm, doubleTimeFallback, rawOnsetDetected, beatsPerBar);
+        tempoLFO.update(dt, bpm, doubleTimeFallback, beatsPerBar, hasClockPhase, continuousBeat, displayQuarterBpm);
         rmsMod.update(dt, rawRms);
     }
 

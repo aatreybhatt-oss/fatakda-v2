@@ -307,6 +307,22 @@ std::string WindowMonitor::pickFolderDialog(const std::string& initialDir) {
     return "";
 }
 
+void WindowMonitor::revealFileInFinder(const std::string& path) {
+    if (path.empty()) return;
+    @autoreleasepool {
+        NSString* nsPath = [NSString stringWithUTF8String:path.c_str()];
+        if (!nsPath) return;
+        NSURL* url = [NSURL fileURLWithPath:nsPath];
+        if (!url) return;
+        BOOL isDir = NO;
+        if ([[NSFileManager defaultManager] fileExistsAtPath:nsPath isDirectory:&isDir] && isDir) {
+            [[NSWorkspace sharedWorkspace] openURL:url];
+        } else {
+            [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[url]];
+        }
+    }
+}
+
 bool WindowMonitor::createWordmarkTexture(const std::string& utf8Text,
                                                  const std::string& fontPath,
                                                  float pointSize,

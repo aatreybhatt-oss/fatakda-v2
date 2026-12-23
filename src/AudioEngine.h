@@ -26,6 +26,72 @@ class AudioEngine {
 public:
     static constexpr size_t WAVEFORM_SIZE = 256;
     static constexpr size_t PCM_RING_FRAMES = 16384;
+    static constexpr size_t REC_PCM_RING_FRAMES = 131072;
+
+    template <size_t Capacity>
+    struct StereoPcmRing {
+        static_assert((Capacity & (Capacity - 1)) == 0, "Capacity must be power of two");
+        std::array<float, Capacity * 2> buffer{};
+        std::atomic<size_t> writePos{0};
+        std::atomic<size_t> readPos{0};
+
+        void reset() {
+            writePos.store(0, std::memory_order_relaxed);
+            readPos.store(0, std::memory_order_relaxed);
+        }
+
+        void drainToLatest() {
+            readPos.store(writePos.load(std::memory_order_acquire), std::memory_order_release);
+        }
+
+        size_t pushInterleavedInput(const float* input, size_t frames, int channels) {
+            if (!input || frames == 0 || channels <= 0) return 0;
+            const size_t rp = readPos.load(std::memory_order_acquire);
+            const size_t wp = writePos.load(std::memory_order_relaxed);
+            const size_t avail = (wp >= rp) ? (wp - rp) : 0;
+            const size_t freeFrames = (avail < Capacity) ? (Capacity - avail) : 0;
+            const size_t toWrite = std::min(frames, freeFrames);
+            constexpr size_t kMask = Capacity - 1;
+            const size_t chCount = static_cast<size_t>(channels);
+            for (size_t i = 0; i < toWrite; ++i) {
+                const size_t dst = ((wp + i) & kMask) * 2;
+                const float left = input[i * chCount];
+                const float right = (channels >= 2) ? input[i * chCount + 1] : left;
+                buffer[dst] = left;
+                buffer[dst + 1] = right;
+            }
+            if (toWrite > 0) {
+                writePos.store(wp + toWrite, std::memory_order_release);
+            }
+            return toWrite;
+        }
+
+        size_t consumeStereo(float* outInterleavedStereo, size_t maxFrames) {
+            if (!outInterleavedStereo || maxFrames == 0) return 0;
+            const size_t wp = writePos.load(std::memory_order_acquire);
+            size_t rp = readPos.load(std::memory_order_relaxed);
+            if (wp <= rp) return 0;
+
+            size_t avail = wp - rp;
+            if (avail > maxFrames) {
+                rp = wp - maxFrames;
+                avail = maxFrames;
+            }
+
+            constexpr size_t kMask = Capacity - 1;
+            const size_t firstIdx = rp & kMask;
+            const size_t firstPart = std::min(avail, Capacity - firstIdx);
+            const size_t secondPart = avail - firstPart;
+
+            std::copy_n(&buffer[firstIdx * 2], firstPart * 2, outInterleavedStereo);
+            if (secondPart > 0) {
+                std::copy_n(&buffer[0], secondPart * 2, outInterleavedStereo + firstPart * 2);
+            }
+
+            readPos.store(rp + avail, std::memory_order_release);
+            return avail;
+        }
+    };
 
     AudioEngine();
     ~AudioEngine();
@@ -53,6 +119,8 @@ public:
     // Live Metrics for UI (Thread-safe)
     float getPeakLevel() const { return m_peakLevel.load(std::memory_order_relaxed); }
     float getRmsLevel() const { return m_rmsLevel.load(std::memory_order_relaxed); }
+    float getRawPeakLevel() const { return m_rawPeakLevel.load(std::memory_order_relaxed); }
+    float getRawRmsLevel() const { return m_rawRmsLevel.load(std::memory_order_relaxed); }
     bool consumeOnsetEvent() { return m_onsetTriggered.exchange(false, std::memory_order_relaxed); }
     bool consumeBeatEvent() { return m_beatTriggered.exchange(false, std::memory_order_relaxed); }
     uint64_t getOnsetCount() const { return m_onsetCount.load(std::memory_order_relaxed); }
@@ -73,6 +141,13 @@ public:
     void copyWaveform(float* outBuffer, size_t count);
     // Consumes full-spectrum interleaved stereo float PCM (pre-LPF) for ProjectM's own FFT
     size_t consumeRawStereoPcm(float* outInterleavedStereo, size_t maxFrames);
+    // Independent full-spectrum stereo PCM stream for Audio+Video recording
+    void setRecordingCaptureEnabled(bool enabled);
+    void drainRecordingAudio();
+    size_t consumeRecordingStereoPcm(float* outInterleavedStereo, size_t maxFrames);
+    uint64_t getRecordingAudioDroppedFrames() const {
+        return m_recDroppedFrames.load(std::memory_order_relaxed);
+    }
 
     // Pre-Filter (Low-Pass Filter) Controls
     void setFilterEnabled(bool enabled) {
@@ -113,6 +188,9 @@ public:
 
     void setTempoRange(double minBpm, double maxBpm);
     void getTempoRange(double& minBpm, double& maxBpm) const;
+
+    void setBeatTrackerBypassed(bool bypassed);
+    bool isBeatTrackerBypassed() const { return m_beatTrackerBypassed.load(std::memory_order_relaxed); }
 
     void resetBeatTracker();
 
@@ -157,9 +235,13 @@ private:
     // Real-time atomic metrics
     std::atomic<float> m_peakLevel{0.0f};
     std::atomic<float> m_rmsLevel{0.0f};
+    std::atomic<float> m_rawPeakLevel{0.0f};
+    std::atomic<float> m_rawRmsLevel{0.0f};
     std::atomic<bool>  m_onsetTriggered{false};
     std::atomic<bool>  m_beatTriggered{false};
     std::atomic<bool>  m_doubleTime{false};
+    std::atomic<bool>  m_beatTrackerBypassed{false};
+    std::atomic<bool>  m_bttModeUpdatePending{false};
     std::atomic<bool>  m_bttResetPending{false};
     std::atomic<bool>  m_beatStateResetPending{false};
     std::atomic<uint64_t> m_onsetCount{0};
@@ -177,10 +259,11 @@ private:
     std::mutex m_waveformMutex;
     std::array<float, WAVEFORM_SIZE> m_waveformBuffer{};
 
-    // Lock-free SPSC full-spectrum stereo PCM ring buffer (for ProjectM FFT)
-    std::array<float, PCM_RING_FRAMES * 2> m_pcmRingBuffer{};
-    std::atomic<size_t> m_pcmWritePos{0};
-    std::atomic<size_t> m_pcmReadPos{0};
+    // Lock-free SPSC full-spectrum stereo PCM ring buffers (ProjectM FFT + MediaRecorder)
+    StereoPcmRing<PCM_RING_FRAMES> m_pcmRing;
+    StereoPcmRing<REC_PCM_RING_FRAMES> m_recPcmRing;
+    std::atomic<bool> m_recCaptureEnabled{false};
+    std::atomic<uint64_t> m_recDroppedFrames{0};
 
     // Cache of devices
     std::vector<AudioDeviceInfo> m_devices;
