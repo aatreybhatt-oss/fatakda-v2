@@ -165,7 +165,8 @@ public:
         if (currentPeriod <= 0.005f) currentPeriod = 0.005f;
         currentFrequency = 1.0f / currentPeriod;
 
-        constexpr float kTwoPi = 2.0f * static_cast<float>(M_PI);
+        constexpr float kPi = 3.14159265358979323846f;
+        constexpr float kTwoPi = 2.0f * kPi;
         if (hasClockPhase) {
             double cyc = std::fmod(continuousBeat / static_cast<double>(mult), 1.0);
             if (cyc < 0.0) cyc += 1.0;

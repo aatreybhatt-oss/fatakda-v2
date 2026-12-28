@@ -13,6 +13,7 @@
 #include <cmath>
 #include <filesystem>
 #include <iostream>
+#include <memory>
 #include <random>
 
 namespace fs = std::filesystem;
@@ -362,11 +363,15 @@ struct MediaLayer::Impl {
     bool mediaLoaded = false;
     bool currentIsVideo = false;
 
+    struct AsyncVideoState {
+        std::atomic<int> rotationDeg{0};
+        std::atomic<uint64_t> loadGeneration{0};
+    };
+
     int rawWidth = 0;
     int rawHeight = 0;
     int rotationDeg = 0;
-    std::atomic<int> asyncVideoRotationDeg{0};
-    std::atomic<uint64_t> loadGeneration{0};
+    std::shared_ptr<AsyncVideoState> asyncState = std::make_shared<AsyncVideoState>();
 
     // Animated image state (e.g., animated GIF)
     std::vector<AnimatedFrame> animFrames;
@@ -460,10 +465,16 @@ struct MediaLayer::Impl {
     void uploadRgbaTexture(const uint8_t* data, int w, int h) {
         if (!data || w <= 0 || h <= 0) return;
         ensureTexture();
+        GLint prevUnpackAlign = 4;
+        GLint prevUnpackRowLen = 0;
+        glGetIntegerv(GL_UNPACK_ALIGNMENT, &prevUnpackAlign);
+        glGetIntegerv(GL_UNPACK_ROW_LENGTH, &prevUnpackRowLen);
         glBindTexture(GL_TEXTURE_2D, texture);
         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
         glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, data);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, prevUnpackAlign);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, prevUnpackRowLen);
         glBindTexture(GL_TEXTURE_2D, 0);
     }
 
@@ -477,6 +488,10 @@ struct MediaLayer::Impl {
 
         if (baseAddr && w > 0 && h > 0) {
             ensureTexture();
+            GLint prevUnpackAlign = 4;
+            GLint prevUnpackRowLen = 0;
+            glGetIntegerv(GL_UNPACK_ALIGNMENT, &prevUnpackAlign);
+            glGetIntegerv(GL_UNPACK_ROW_LENGTH, &prevUnpackRowLen);
             glBindTexture(GL_TEXTURE_2D, texture);
             glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
             glPixelStorei(GL_UNPACK_ROW_LENGTH, static_cast<GLint>(bpr / 4));
@@ -491,7 +506,8 @@ struct MediaLayer::Impl {
                              static_cast<GLsizei>(w), static_cast<GLsizei>(h),
                              0, GL_BGRA, GL_UNSIGNED_BYTE, baseAddr);
             }
-            glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, prevUnpackAlign);
+            glPixelStorei(GL_UNPACK_ROW_LENGTH, prevUnpackRowLen);
             glBindTexture(GL_TEXTURE_2D, 0);
             mediaLoaded = true;
 
@@ -513,7 +529,7 @@ struct MediaLayer::Impl {
     }
 
     void stopPlayback() {
-        loadGeneration.fetch_add(1, std::memory_order_relaxed);
+        asyncState->loadGeneration.fetch_add(1, std::memory_order_relaxed);
         if (endObserver) {
             [[NSNotificationCenter defaultCenter] removeObserver:endObserver];
             endObserver = nil;
@@ -530,7 +546,7 @@ struct MediaLayer::Impl {
         rawWidth = 0;
         rawHeight = 0;
         rotationDeg = 0;
-        asyncVideoRotationDeg.store(0, std::memory_order_relaxed);
+        asyncState->rotationDeg.store(0, std::memory_order_relaxed);
         mediaLoaded = false;
         currentIsVideo = false;
         videoPaletteExtracted = false;
@@ -650,14 +666,13 @@ struct MediaLayer::Impl {
             videoOutput = [[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:attrs];
             [item addOutput:videoOutput];
 
-            uint64_t gen = loadGeneration.load(std::memory_order_relaxed);
-            std::atomic<int>* rotOut = &asyncVideoRotationDeg;
-            std::atomic<uint64_t>* genPtr = &loadGeneration;
+            uint64_t gen = asyncState->loadGeneration.load(std::memory_order_relaxed);
+            std::shared_ptr<AsyncVideoState> state = asyncState;
             [asset loadTracksWithMediaType:AVMediaTypeVideo
                          completionHandler:^(NSArray<AVAssetTrack*>* tracks, NSError* error) {
                 (void)error;
                 if (!tracks || tracks.count == 0) return;
-                if (genPtr->load(std::memory_order_relaxed) != gen) return;
+                if (state->loadGeneration.load(std::memory_order_relaxed) != gen) return;
 
                 AVAssetTrack* track = tracks.firstObject;
                 CGAffineTransform t = track.preferredTransform;
@@ -665,9 +680,9 @@ struct MediaLayer::Impl {
                 int deg = static_cast<int>(std::llround(angleRad * 180.0 / M_PI));
                 deg = ((deg % 360) + 360) % 360;
                 if (deg == 90 || deg == 180 || deg == 270) {
-                    rotOut->store(deg, std::memory_order_relaxed);
+                    state->rotationDeg.store(deg, std::memory_order_relaxed);
                 } else {
-                    rotOut->store(0, std::memory_order_relaxed);
+                    state->rotationDeg.store(0, std::memory_order_relaxed);
                 }
             }];
 
@@ -919,7 +934,7 @@ void MediaLayer::update(float dt,
     // 2. Pull live decoded video frame or advance animated GIF
     if (m_impl->currentIsVideo && m_impl->videoOutput && m_impl->player) {
         @autoreleasepool {
-            m_impl->rotationDeg = m_impl->asyncVideoRotationDeg.load(std::memory_order_relaxed);
+            m_impl->rotationDeg = m_impl->asyncState->rotationDeg.load(std::memory_order_relaxed);
             CMTime hostNow = CMClockGetTime(CMClockGetHostTimeClock());
             CMTime itemTime = [m_impl->videoOutput itemTimeForHostTime:CMTimeGetSeconds(hostNow)];
             if (CMTIME_IS_VALID(itemTime) && [m_impl->videoOutput hasNewPixelBufferForItemTime:itemTime]) {

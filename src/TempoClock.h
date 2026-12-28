@@ -103,6 +103,7 @@ private:
 
     // Link tracking state
     bool m_linkInitialized = false;
+    bool m_linkResyncAnchorOnly = false;
     double m_prevRawLinkBeat = 0.0;
     std::size_t m_prevLinkPeers = 0;
 

@@ -354,14 +354,18 @@ public:
     void refreshPlaylists() {
         m_playlists.clear();
         std::error_code ec;
-        if (!std::filesystem::exists(m_dir, ec)) {
+        const std::filesystem::path dirPath = PlatformPaths::pathFromUtf8(m_dir);
+        if (!std::filesystem::exists(dirPath, ec)) {
             m_selectedPlaylistIdx = -1;
             return;
         }
-        for (const auto& entry : std::filesystem::directory_iterator(m_dir, ec)) {
+        for (const auto& entry : std::filesystem::directory_iterator(dirPath, ec)) {
             if (!entry.is_regular_file(ec)) continue;
             if (entry.path().extension() == ".playlist") {
-                m_playlists.push_back({entry.path().stem().string(), entry.path().string()});
+                m_playlists.push_back({
+                    PlatformPaths::pathToUtf8(entry.path().stem()),
+                    PlatformPaths::pathToUtf8(entry.path())
+                });
             }
         }
         std::sort(m_playlists.begin(), m_playlists.end(), [](const PresetPlaylistEntry& a, const PresetPlaylistEntry& b) {
@@ -413,7 +417,8 @@ public:
             return false;
         }
         std::error_code ec;
-        bool removed = std::filesystem::remove(m_playlists[static_cast<size_t>(m_selectedPlaylistIdx)].path, ec);
+        bool removed = std::filesystem::remove(
+            PlatformPaths::pathFromUtf8(m_playlists[static_cast<size_t>(m_selectedPlaylistIdx)].path), ec);
         if (!removed || ec) {
             return false;
         }
@@ -470,6 +475,10 @@ public:
             m_elapsedSeconds = 0.0;
             m_elapsedBeats = 0.0;
         }
+        m_shufflePlayedIndices.clear();
+        if (m_autoCycleEnabled && m_activeIndex >= 0) {
+            markShufflePlayed(m_activeIndex);
+        }
         persistActive();
         return true;
     }
@@ -493,6 +502,10 @@ public:
             ++m_activeIndex;
         }
 
+        m_shufflePlayedIndices.clear();
+        if (m_autoCycleEnabled && m_activeIndex >= 0) {
+            markShufflePlayed(m_activeIndex);
+        }
         persistActive();
         return true;
     }
@@ -570,11 +583,19 @@ public:
 
     void setShuffle(bool enabled) {
         m_state.shuffle = enabled;
+        m_shufflePlayedIndices.clear();
+        if (m_autoCycleEnabled && m_activeIndex >= 0) {
+            markShufflePlayed(m_activeIndex);
+        }
         persistActive();
     }
 
     void setLoop(bool enabled) {
         m_state.loop = enabled;
+        m_shufflePlayedIndices.clear();
+        if (m_autoCycleEnabled && m_activeIndex >= 0) {
+            markShufflePlayed(m_activeIndex);
+        }
         persistActive();
     }
 
@@ -586,12 +607,13 @@ public:
         m_activeName = cleanName;
 
         std::error_code ec;
-        std::filesystem::create_directories(m_dir, ec);
+        const std::filesystem::path dirPath = PlatformPaths::pathFromUtf8(m_dir);
+        std::filesystem::create_directories(dirPath, ec);
         if (ec) {
             return false;
         }
 
-        std::string filePath = (std::filesystem::path(m_dir) / (cleanName + ".playlist")).string();
+        std::string filePath = PlatformPaths::pathToUtf8(dirPath / PlatformPaths::pathFromUtf8(cleanName + ".playlist"));
         if (!writeStateToFile(filePath, clamped(m_state))) {
             return false;
         }
@@ -622,6 +644,7 @@ public:
         m_activeIndex = -1;
         m_elapsedSeconds = 0.0;
         m_elapsedBeats = 0.0;
+        m_shufflePlayedIndices.clear();
     }
 
     bool activateItem(int index, const PresetManager& pm, std::string& outPresetName) {
@@ -632,6 +655,9 @@ public:
         m_activeIndex = index;
         m_elapsedSeconds = 0.0;
         m_elapsedBeats = 0.0;
+        if (m_autoCycleEnabled) {
+            markShufflePlayed(index);
+        }
         outPresetName = m_state.items[static_cast<size_t>(index)].presetName;
         return true;
     }
@@ -643,6 +669,7 @@ public:
         outInitialPresetName.clear();
         std::vector<int> valid = collectValidIndices(pm);
         outHasValidPresets = !valid.empty();
+        m_shufflePlayedIndices.clear();
 
         if (!enabled) {
             m_autoCycleEnabled = false;
@@ -670,6 +697,9 @@ public:
             }
             m_activeIndex = chosen;
             outInitialPresetName = m_state.items[static_cast<size_t>(chosen)].presetName;
+        }
+        if (m_activeIndex >= 0) {
+            markShufflePlayed(m_activeIndex);
         }
     }
 
@@ -757,16 +787,21 @@ public:
             return false;
         }
 
+        if (m_activeIndex >= 0) {
+            markShufflePlayed(m_activeIndex);
+        }
         int nextIdx = findNextValidIndex(pm, /*forAutoCycle=*/true);
         if (nextIdx < 0) {
             m_autoCycleEnabled = false;
             m_elapsedSeconds = 0.0;
             m_elapsedBeats = 0.0;
+            m_shufflePlayedIndices.clear();
             outStoppedAtEnd = true;
             return false;
         }
 
         m_activeIndex = nextIdx;
+        markShufflePlayed(nextIdx);
         m_elapsedSeconds = 0.0;
         m_elapsedBeats = useMusical ? carryBeats : 0.0;
         outPresetName = m_state.items[static_cast<size_t>(nextIdx)].presetName;
@@ -775,7 +810,7 @@ public:
 
     static bool writeStateToFile(const std::string& path, const PresetPlaylistState& raw) {
         PresetPlaylistState s = clamped(raw);
-        std::ofstream out(path, std::ios::trunc);
+        std::ofstream out(PlatformPaths::pathFromUtf8(path), std::ios::trunc);
         if (!out.is_open()) {
             return false;
         }
@@ -801,7 +836,7 @@ public:
     }
 
     static bool readStateFromFile(const std::string& path, PresetPlaylistState& outState) {
-        std::ifstream in(path);
+        std::ifstream in(PlatformPaths::pathFromUtf8(path));
         if (!in.is_open()) {
             return false;
         }
@@ -879,7 +914,20 @@ private:
     bool m_autoCycleEnabled = false;
     double m_elapsedSeconds = 0.0;
     double m_elapsedBeats = 0.0;
+    std::vector<int> m_shufflePlayedIndices;
     std::mt19937 m_rng;
+
+    void markShufflePlayed(int idx) {
+        if (idx < 0) return;
+        if (!isShufflePlayed(idx)) {
+            m_shufflePlayedIndices.push_back(idx);
+        }
+    }
+
+    bool isShufflePlayed(int idx) const {
+        return std::find(m_shufflePlayedIndices.begin(), m_shufflePlayedIndices.end(), idx) !=
+               m_shufflePlayedIndices.end();
+    }
 
     static float clampInterval(float sec) {
         if (!std::isfinite(sec)) return kDefaultIntervalSeconds;
@@ -903,13 +951,13 @@ private:
         return s;
     }
 
-    std::string activeMarkerPath() const {
-        return (std::filesystem::path(m_dir) / ".active_playlist").string();
+    std::filesystem::path activeMarkerPath() const {
+        return PlatformPaths::pathFromUtf8(m_dir) / ".active_playlist";
     }
 
     void writeActivePlaylistMarker(const std::string& name) const {
         std::error_code ec;
-        std::filesystem::create_directories(m_dir, ec);
+        std::filesystem::create_directories(PlatformPaths::pathFromUtf8(m_dir), ec);
         if (ec) return;
         std::ofstream out(activeMarkerPath(), std::ios::trunc);
         if (out.is_open()) {
@@ -955,6 +1003,7 @@ private:
         m_autoCycleEnabled = false;
         m_elapsedSeconds = 0.0;
         m_elapsedBeats = 0.0;
+        m_shufflePlayedIndices.clear();
     }
 
     std::vector<int> collectValidIndices(const PresetManager& pm) const {
@@ -980,6 +1029,20 @@ private:
                     return -1;
                 }
                 return valid.front();
+            }
+            if (forAutoCycle && !m_state.loop) {
+                std::vector<int> unplayed;
+                unplayed.reserve(valid.size());
+                for (int idx : valid) {
+                    if (idx != m_activeIndex && !isShufflePlayed(idx)) {
+                        unplayed.push_back(idx);
+                    }
+                }
+                if (unplayed.empty()) {
+                    return -1;
+                }
+                std::uniform_int_distribution<size_t> dist(0, unplayed.size() - 1);
+                return unplayed[dist(m_rng)];
             }
             std::vector<int> pool;
             pool.reserve(valid.size());

@@ -446,6 +446,7 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         latestPixels_.clear();
         latestW_ = latestH_ = 0;
+        hasSignal_ = false;
     }
 
     void markNoSignal() {
@@ -470,6 +471,9 @@ public:
             return;
         }
 
+        const GLboolean prevScissor = glIsEnabled(GL_SCISSOR_TEST);
+        if (prevScissor) glDisable(GL_SCISSOR_TEST);
+
         glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(srcFbo));
         glReadBuffer(srcFbo == 0 ? GL_BACK : GL_COLOR_ATTACHMENT0);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo_);
@@ -477,6 +481,7 @@ public:
 
         readbackFromInternalFbo();
 
+        if (prevScissor) glEnable(GL_SCISSOR_TEST);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prevReadFbo));
         glReadBuffer(static_cast<GLenum>(prevReadBuf));
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(prevDrawFbo));
