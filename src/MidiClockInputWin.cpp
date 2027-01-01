@@ -128,7 +128,7 @@ bool MidiClockInput::selectSourceByName(const std::string& sourceName) {
         }
     }
 
-    if (!found && !sourceName.empty()) {
+    if ((!found && !sourceName.empty()) || resolvedName.empty()) {
         m_impl->selectedName.clear();
         m_impl->decoder.setConnectedSourceName("");
         return false;

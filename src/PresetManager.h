@@ -98,13 +98,14 @@ public:
     void refresh() {
         m_presets.clear();
         std::error_code ec;
-        if (!std::filesystem::exists(m_dir, ec)) {
+        const std::filesystem::path dirPath = PlatformPaths::pathFromUtf8(m_dir);
+        if (!std::filesystem::exists(dirPath, ec)) {
             return;
         }
-        for (const auto& entry : std::filesystem::directory_iterator(m_dir, ec)) {
+        for (const auto& entry : std::filesystem::directory_iterator(dirPath, ec)) {
             if (!entry.is_regular_file(ec)) continue;
             if (entry.path().extension() == ".preset") {
-                m_presets.push_back({entry.path().stem().string(), entry.path().string()});
+                m_presets.push_back({PlatformPaths::pathToUtf8(entry.path().stem()), PlatformPaths::pathToUtf8(entry.path())});
             }
         }
         std::sort(m_presets.begin(), m_presets.end(), [](const PresetEntry& a, const PresetEntry& b) {
@@ -239,12 +240,13 @@ public:
         }
 
         std::error_code ec;
-        std::filesystem::create_directories(m_dir, ec);
+        const std::filesystem::path dirPath = PlatformPaths::pathFromUtf8(m_dir);
+        std::filesystem::create_directories(dirPath, ec);
         if (ec) {
             return false;
         }
 
-        std::string filePath = (std::filesystem::path(m_dir) / (cleanName + ".preset")).string();
+        std::string filePath = PlatformPaths::pathToUtf8(dirPath / PlatformPaths::pathFromUtf8(cleanName + ".preset"));
         if (!writeStateToFile(filePath, clamped(state))) {
             return false;
         }
@@ -266,7 +268,7 @@ public:
             return false;
         }
         std::error_code ec;
-        bool removed = std::filesystem::remove(m_presets[static_cast<size_t>(index)].path, ec);
+        bool removed = std::filesystem::remove(PlatformPaths::pathFromUtf8(m_presets[static_cast<size_t>(index)].path), ec);
         refresh();
         return removed && !ec;
     }
@@ -281,7 +283,7 @@ public:
     }
 
     static bool writeStateToFile(const std::string& path, const PresetState& s) {
-        std::ofstream out(path, std::ios::trunc);
+        std::ofstream out(PlatformPaths::pathFromUtf8(path), std::ios::trunc);
         if (!out.is_open()) {
             return false;
         }
@@ -389,7 +391,7 @@ public:
     }
 
     static bool readStateFromFile(const std::string& path, PresetState& outState) {
-        std::ifstream in(path);
+        std::ifstream in(PlatformPaths::pathFromUtf8(path));
         if (!in.is_open()) {
             return false;
         }

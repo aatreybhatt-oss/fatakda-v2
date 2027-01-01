@@ -1,4 +1,5 @@
 #include "ProjectMLayer.h"
+#include "PlatformPaths.h"
 #include "WindowUtils.h"
 
 #include <projectM-4/projectM.h>
@@ -156,9 +157,9 @@ std::string toLowerAscii(std::string s) {
 std::string normalizePathForCompare(const std::string& p) {
     if (p.empty()) return "";
     std::error_code ec;
-    fs::path canonical = fs::weakly_canonical(fs::u8path(p), ec);
-    if (!ec) return canonical.string();
-    return fs::u8path(p).lexically_normal().string();
+    fs::path canonical = fs::weakly_canonical(PlatformPaths::pathFromUtf8(p), ec);
+    if (!ec) return PlatformPaths::pathToUtf8(canonical);
+    return PlatformPaths::pathToUtf8(PlatformPaths::pathFromUtf8(p).lexically_normal());
 }
 
 void computeCappedRenderSize(int canvasW, int canvasH, int& outW, int& outH) {
@@ -628,19 +629,19 @@ void ProjectMLayer::updateTextureSearchPaths(const std::string& presetPath) {
         if (dir.empty()) return;
         std::error_code ec;
         if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) return;
-        std::string s = dir.string();
+        std::string s = PlatformPaths::pathToUtf8(dir);
         if (std::find(candidates.begin(), candidates.end(), s) == candidates.end()) {
             candidates.push_back(s);
         }
     };
 
     if (!m_folderPath.empty()) {
-        fs::path root = fs::u8path(m_folderPath);
+        fs::path root = PlatformPaths::pathFromUtf8(m_folderPath);
         pushUniqueDir(root);
         pushUniqueDir(root / "textures");
     }
     if (!presetPath.empty()) {
-        fs::path parent = fs::u8path(presetPath).parent_path();
+        fs::path parent = PlatformPaths::pathFromUtf8(presetPath).parent_path();
         pushUniqueDir(parent);
         pushUniqueDir(parent / "textures");
     }
@@ -667,7 +668,7 @@ bool ProjectMLayer::loadPresetAtIndex(int index, bool hardCut) {
 
     m_currentIndex = index;
     m_activePresetPath = path;
-    m_activePresetName = fs::u8path(path).stem().string();
+    m_activePresetName = PlatformPaths::pathToUtf8(PlatformPaths::pathFromUtf8(path).stem());
     return true;
 }
 
@@ -676,7 +677,7 @@ bool ProjectMLayer::loadFolder(const std::string& folderPath, bool loadFirst, bo
     if (folderPath.empty()) return false;
 
     std::error_code ec;
-    fs::path dir = fs::u8path(folderPath);
+    fs::path dir = PlatformPaths::pathFromUtf8(folderPath);
     if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) {
         return false;
     }
@@ -697,20 +698,20 @@ bool ProjectMLayer::loadFolder(const std::string& folderPath, bool loadFirst, bo
         }
         std::error_code fileEc;
         if (!it->is_regular_file(fileEc)) continue;
-        std::string ext = toLowerAscii(it->path().extension().string());
+        std::string ext = toLowerAscii(PlatformPaths::pathToUtf8(it->path().extension()));
         if (ext == ".milk") {
-            found.push_back(it->path().string());
+            found.push_back(PlatformPaths::pathToUtf8(it->path()));
         }
     }
 
     std::sort(found.begin(), found.end(), [](const std::string& a, const std::string& b) {
-        std::string nameA = toLowerAscii(fs::u8path(a).filename().string());
-        std::string nameB = toLowerAscii(fs::u8path(b).filename().string());
+        std::string nameA = toLowerAscii(PlatformPaths::pathToUtf8(PlatformPaths::pathFromUtf8(a).filename()));
+        std::string nameB = toLowerAscii(PlatformPaths::pathToUtf8(PlatformPaths::pathFromUtf8(b).filename()));
         if (nameA != nameB) return nameA < nameB;
         return toLowerAscii(a) < toLowerAscii(b);
     });
 
-    m_folderPath = dir.string();
+    m_folderPath = PlatformPaths::pathToUtf8(dir);
     m_presetPaths = std::move(found);
     m_history.clear();
     m_currentIndex = -1;
@@ -744,9 +745,10 @@ bool ProjectMLayer::loadFolderAndPreset(const std::string& folderPath,
         }
         // Preset may have been passed standalone or folder didn't match; try direct load.
         std::error_code ec;
-        if (fs::exists(fs::u8path(presetPath), ec) && fs::is_regular_file(fs::u8path(presetPath), ec)) {
+        const fs::path presetFsPath = PlatformPaths::pathFromUtf8(presetPath);
+        if (fs::exists(presetFsPath, ec) && fs::is_regular_file(presetFsPath, ec)) {
             if (m_folderPath.empty()) {
-                loadFolder(fs::u8path(presetPath).parent_path().string(), /*loadFirst=*/false, hardCut);
+                loadFolder(PlatformPaths::pathToUtf8(presetFsPath.parent_path()), /*loadFirst=*/false, hardCut);
                 for (size_t i = 0; i < m_presetPaths.size(); ++i) {
                     if (normalizePathForCompare(m_presetPaths[i]) == targetNorm) {
                         return loadPresetAtIndex(static_cast<int>(i), hardCut);
@@ -768,7 +770,7 @@ bool ProjectMLayer::loadPresetFile(const std::string& presetPath, bool hardCut) 
     if (!m_pm || presetPath.empty()) return false;
 
     std::error_code ec;
-    fs::path p = fs::u8path(presetPath);
+    fs::path p = PlatformPaths::pathFromUtf8(presetPath);
     if (!fs::exists(p, ec) || !fs::is_regular_file(p, ec)) {
         return false;
     }
@@ -783,7 +785,7 @@ bool ProjectMLayer::loadPresetFile(const std::string& presetPath, bool hardCut) 
     updateTextureSearchPaths(presetPath);
     projectm_load_preset_file(static_cast<projectm_handle>(m_pm), presetPath.c_str(), !hardCut);
     m_activePresetPath = presetPath;
-    m_activePresetName = p.stem().string();
+    m_activePresetName = PlatformPaths::pathToUtf8(p.stem());
     return true;
 }
 

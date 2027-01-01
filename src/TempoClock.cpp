@@ -34,6 +34,7 @@ void TempoClock::setMode(TempoSourceMode mode, AudioEngine& audio, LinkSync& lin
 
     if (m_mode == TempoSourceMode::Link) {
         m_linkInitialized = false;
+        m_linkResyncAnchorOnly = false;
         m_prevLinkPeers = 0;
     } else if (m_mode == TempoSourceMode::MidiClock) {
         m_midiLocked = false;
@@ -85,6 +86,7 @@ void TempoClock::applyTimeSigOrRateResync(int oldDen, int oldRateChoice) {
     (void)oldRateChoice;
     if (m_mode == TempoSourceMode::Link) {
         m_linkInitialized = false;
+        m_linkResyncAnchorOnly = false;
     } else if (m_mode == TempoSourceMode::MidiClock) {
         m_midiLocked = false;
     }
@@ -138,8 +140,10 @@ void TempoClock::alignBeatOne() {
     m_suppressNextBeatDelta = true;
 
     if (m_mode == TempoSourceMode::Link) {
-        // Keep tracking relative to Link's current beat without disturbing other peers
+        // Keep Bar 1, Beat 1 alignment and re-anchor Link delta on the next poll
+        // without snapping back to Link's bar phase or disturbing other peers.
         m_linkInitialized = true;
+        m_linkResyncAnchorOnly = true;
     } else if (m_mode == TempoSourceMode::MidiClock) {
         m_midiLocked = false;
     }
@@ -276,8 +280,12 @@ TempoFrameState TempoClock::update(float dtFallback,
         if (snap.enabled && snap.numPeers > 0) {
             if (!m_linkInitialized || peersJustAppeared) {
                 m_linkInitialized = true;
+                m_linkResyncAnchorOnly = false;
                 m_prevRawLinkBeat = rawLinkBeatUnits;
                 snapToBarPhaseMonotonic(rawLinkBeatUnits);
+            } else if (m_linkResyncAnchorOnly) {
+                m_linkResyncAnchorOnly = false;
+                m_prevRawLinkBeat = rawLinkBeatUnits;
             } else {
                 const double delta = rawLinkBeatUnits - m_prevRawLinkBeat;
                 m_prevRawLinkBeat = rawLinkBeatUnits;

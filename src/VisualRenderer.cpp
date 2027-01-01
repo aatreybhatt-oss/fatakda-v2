@@ -614,6 +614,8 @@ void VisualRenderer::render(int width, int height, const VisualParams& params, f
     if (useScaledFbo) {
         glBindFramebuffer(GL_FRAMEBUFFER, m_fbo);
         glViewport(0, 0, renderW, renderH);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_SCISSOR_TEST);
         glDisable(GL_BLEND);
     } else {
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(targetDrawFbo));

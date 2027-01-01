@@ -26,6 +26,8 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -61,6 +63,12 @@ struct QueuedVideoFrameWin {
     std::vector<uint8_t> bgra;
     double captureSec = 0.0;
 };
+
+std::string formatHresultError(const char* stage, HRESULT hr) {
+    char buf[160];
+    std::snprintf(buf, sizeof(buf), "%s (HRESULT 0x%08lX)", stage, static_cast<unsigned long>(hr));
+    return std::string(buf);
+}
 
 } // namespace
 
@@ -145,6 +153,8 @@ struct MediaRecorder::Impl {
     int targetAudioRate = 48000;
     double resamplePhase = 0.0;
     int64_t totalAudioFramesWritten = 0;
+    std::vector<float> resampledBuf;
+    std::vector<int16_t> pcm16Buf;
 
     AudioEngine* audioEngine = nullptr;
     std::mutex queueMutex;
@@ -235,6 +245,11 @@ struct MediaRecorder::Impl {
         if (vbo) { glDeleteBuffers(1, &vbo); vbo = 0; }
         if (vao) { glDeleteVertexArrays(1, &vao); vao = 0; }
         if (program) { glDeleteProgram(program); program = 0; }
+        renderW = renderH = capW = capH = pboW = pboH = 0;
+        slotValid[0] = slotValid[1] = false;
+        slotCaptureSec[0] = slotCaptureSec[1] = 0.0;
+        writeIdx = 0;
+        hasNextCaptureDue = false;
         glInitialized = false;
     }
 
@@ -249,6 +264,8 @@ struct MediaRecorder::Impl {
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex));
         glBindFramebuffer(GL_FRAMEBUFFER, renderFbo);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, renderTex, 0);
@@ -322,6 +339,9 @@ struct MediaRecorder::Impl {
         glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
         glGetIntegerv(GL_ACTIVE_TEXTURE, &prevTexUnit);
         glGetIntegerv(GL_VIEWPORT, prevVp);
+        const GLboolean prevBlend = glIsEnabled(GL_BLEND);
+        const GLboolean prevDepth = glIsEnabled(GL_DEPTH_TEST);
+        const GLboolean prevScissor = glIsEnabled(GL_SCISSOR_TEST);
 
         glBindFramebuffer(GL_FRAMEBUFFER, capFbo);
         glViewport(0, 0, capW, capH);
@@ -377,16 +397,83 @@ struct MediaRecorder::Impl {
         glUseProgram(static_cast<GLuint>(prevProg));
         glBindVertexArray(static_cast<GLuint>(prevVao));
         glActiveTexture(static_cast<GLenum>(prevTexUnit));
+        if (prevBlend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
+        if (prevDepth) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
+        if (prevScissor) glEnable(GL_SCISSOR_TEST); else glDisable(GL_SCISSOR_TEST);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prevRead));
         glReadBuffer(static_cast<GLenum>(prevReadBuf));
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(prevDraw));
         glViewport(prevVp[0], prevVp[1], prevVp[2], prevVp[3]);
     }
 
+    void appendAudioFrames(const float* interleavedStereo, size_t frameCount) {
+        if (!sessionStarted || !activeRecordAudio || !sinkWriter || !interleavedStereo || frameCount == 0) {
+            return;
+        }
+
+        MediaRecorderCommon::resampleStereoLinear(interleavedStereo,
+                                                  frameCount,
+                                                  inputSampleRate,
+                                                  targetAudioRate,
+                                                  resamplePhase,
+                                                  resampledBuf);
+        const size_t totalOut = resampledBuf.size() / 2u;
+        if (totalOut == 0) return;
+
+        // Re-anchor sample clock if PortAudio paused/resumed (> 80 ms gap)
+        const double expectedSec = std::max(0.0, steadyNowSec() - sessionStartSec);
+        const double writtenSec = static_cast<double>(totalAudioFramesWritten) / static_cast<double>(targetAudioRate);
+        const double chunkSec = static_cast<double>(totalOut) / static_cast<double>(targetAudioRate);
+        if (totalAudioFramesWritten == 0 && expectedSec > chunkSec) {
+            totalAudioFramesWritten = static_cast<int64_t>(std::llround(
+                std::max(0.0, expectedSec - chunkSec) * static_cast<double>(targetAudioRate)));
+        } else if (std::fabs((expectedSec - chunkSec) - writtenSec) > 0.080) {
+            const int64_t aligned = static_cast<int64_t>(std::llround(
+                std::max(0.0, expectedSec - chunkSec) * static_cast<double>(targetAudioRate)));
+            if (aligned > totalAudioFramesWritten) {
+                totalAudioFramesWritten = aligned;
+            }
+        }
+
+        // Media Foundation's AAC encoder MFT requires 16-bit signed integer PCM input
+        const size_t sampleCount = totalOut * 2u;
+        pcm16Buf.resize(sampleCount);
+        for (size_t i = 0; i < sampleCount; ++i) {
+            const float clamped = std::clamp(resampledBuf[i], -1.0f, 1.0f);
+            pcm16Buf[i] = static_cast<int16_t>(std::lrintf(clamped * 32767.0f));
+        }
+
+        const DWORD aBytes = static_cast<DWORD>(sampleCount * sizeof(int16_t));
+        IMFMediaBuffer* aBuf = nullptr;
+        IMFSample* aSample = nullptr;
+        if (SUCCEEDED(MFCreateMemoryBuffer(aBytes, &aBuf))) {
+            BYTE* dst = nullptr;
+            if (SUCCEEDED(aBuf->Lock(&dst, nullptr, nullptr))) {
+                std::memcpy(dst, pcm16Buf.data(), aBytes);
+                aBuf->Unlock();
+                aBuf->SetCurrentLength(aBytes);
+            }
+            if (SUCCEEDED(MFCreateSample(&aSample))) {
+                aSample->AddBuffer(aBuf);
+                const LONGLONG aHns = (totalAudioFramesWritten * 10000000LL) / targetAudioRate;
+                const LONGLONG aDur = (static_cast<LONGLONG>(totalOut) * 10000000LL) / targetAudioRate;
+                aSample->SetSampleTime(aHns);
+                aSample->SetSampleDuration(aDur);
+                if (SUCCEEDED(sinkWriter->WriteSample(audioStreamIndex, aSample))) {
+                    totalAudioFramesWritten += static_cast<int64_t>(totalOut);
+                }
+                aSample->Release();
+            }
+            aBuf->Release();
+        }
+    }
+
     void encoderLoop() {
-        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        const bool comInitialized = SUCCEEDED(comHr);
         std::vector<float> audioChunk(16384 * 2, 0.0f);
-        std::vector<float> resampledBuf;
+        bool writerFailed = false;
+        std::string failureMessage;
 
         while (true) {
             QueuedVideoFrameWin vFrame;
@@ -407,121 +494,121 @@ struct MediaRecorder::Impl {
                 }
             }
 
-            if (hasVideo && sinkWriter) {
+            if (hasVideo && sinkWriter && !writerFailed) {
                 if (!sessionStarted) {
-                    sinkWriter->BeginWriting();
-                    sessionStarted = true;
-                    sessionStartSec = vFrame.captureSec;
-                    prevVideoHns = -1;
-                    if (activeRecordAudio && audioEngine) {
-                        audioEngine->setRecordingCaptureEnabled(true);
+                    const HRESULT beginHr = sinkWriter->BeginWriting();
+                    if (FAILED(beginHr)) {
+                        writerFailed = true;
+                        failureMessage = formatHresultError("Failed to begin MP4 writing", beginHr);
+                        recordingActive.store(false, std::memory_order_release);
+                    } else {
+                        sessionStarted = true;
+                        sessionStartSec = vFrame.captureSec;
+                        prevVideoHns = -1;
+                        if (activeRecordAudio && audioEngine) {
+                            audioEngine->setRecordingCaptureEnabled(true);
+                        }
                     }
                 }
 
-                const double relSec = std::max(0.0, vFrame.captureSec - sessionStartSec);
-                LONGLONG hns = static_cast<LONGLONG>(std::llround(relSec * 10000000.0));
-                if (hns <= prevVideoHns) hns = prevVideoHns + 10000;
-                const LONGLONG durHns = 10000000LL / std::max(1, activeFps);
+                if (sessionStarted && !writerFailed) {
+                    const double relSec = std::max(0.0, vFrame.captureSec - sessionStartSec);
+                    LONGLONG hns = static_cast<LONGLONG>(std::llround(relSec * 10000000.0));
+                    if (hns <= prevVideoHns) hns = prevVideoHns + 10000;
+                    const LONGLONG durHns = 10000000LL / std::max(1, activeFps);
 
-                IMFSample* sample = nullptr;
-                IMFMediaBuffer* buffer = nullptr;
-                const DWORD bytes = static_cast<DWORD>(vFrame.bgra.size());
-                if (SUCCEEDED(MFCreateMemoryBuffer(bytes, &buffer))) {
-                    BYTE* dst = nullptr;
-                    if (SUCCEEDED(buffer->Lock(&dst, nullptr, nullptr))) {
-                        std::memcpy(dst, vFrame.bgra.data(), bytes);
-                        buffer->Unlock();
-                        buffer->SetCurrentLength(bytes);
-                    }
-                    if (SUCCEEDED(MFCreateSample(&sample))) {
-                        sample->AddBuffer(buffer);
-                        sample->SetSampleTime(hns);
-                        sample->SetSampleDuration(durHns);
-                        if (SUCCEEDED(sinkWriter->WriteSample(videoStreamIndex, sample))) {
-                            prevVideoHns = hns;
-                            writtenFrames.fetch_add(1, std::memory_order_relaxed);
-                        } else {
-                            droppedFrames.fetch_add(1, std::memory_order_relaxed);
+                    IMFSample* sample = nullptr;
+                    IMFMediaBuffer* buffer = nullptr;
+                    const DWORD bytes = static_cast<DWORD>(vFrame.bgra.size());
+                    if (SUCCEEDED(MFCreateMemoryBuffer(bytes, &buffer))) {
+                        BYTE* dst = nullptr;
+                        if (SUCCEEDED(buffer->Lock(&dst, nullptr, nullptr))) {
+                            std::memcpy(dst, vFrame.bgra.data(), bytes);
+                            buffer->Unlock();
+                            buffer->SetCurrentLength(bytes);
                         }
-                        sample->Release();
+                        if (SUCCEEDED(MFCreateSample(&sample))) {
+                            sample->AddBuffer(buffer);
+                            sample->SetSampleTime(hns);
+                            sample->SetSampleDuration(durHns);
+                            if (SUCCEEDED(sinkWriter->WriteSample(videoStreamIndex, sample))) {
+                                prevVideoHns = hns;
+                                writtenFrames.fetch_add(1, std::memory_order_relaxed);
+                            } else {
+                                droppedFrames.fetch_add(1, std::memory_order_relaxed);
+                            }
+                            sample->Release();
+                        }
+                        buffer->Release();
                     }
-                    buffer->Release();
                 }
             }
 
-            if (sessionStarted && activeRecordAudio && audioEngine && sinkWriter) {
+            if (sessionStarted && !writerFailed && activeRecordAudio && audioEngine && sinkWriter) {
                 const size_t got = audioEngine->consumeRecordingStereoPcm(audioChunk.data(), 16384);
                 if (got > 0) {
-                    MediaRecorderCommon::resampleStereoLinear(audioChunk.data(), got,
-                                                              inputSampleRate, targetAudioRate,
-                                                              resamplePhase, resampledBuf);
-                    const size_t totalOut = resampledBuf.size() / 2u;
-                    if (totalOut > 0) {
-                        const double expectedSec = std::max(0.0, steadyNowSec() - sessionStartSec);
-                        const double writtenSec = static_cast<double>(totalAudioFramesWritten) / targetAudioRate;
-                        const double chunkSec = static_cast<double>(totalOut) / targetAudioRate;
-                        if (std::fabs((expectedSec - chunkSec) - writtenSec) > 0.080) {
-                            const int64_t aligned = static_cast<int64_t>(std::llround(
-                                std::max(0.0, expectedSec - chunkSec) * targetAudioRate));
-                            if (aligned > totalAudioFramesWritten) totalAudioFramesWritten = aligned;
-                        }
-
-                        const DWORD aBytes = static_cast<DWORD>(totalOut * 2u * sizeof(float));
-                        IMFMediaBuffer* aBuf = nullptr;
-                        IMFSample* aSample = nullptr;
-                        if (SUCCEEDED(MFCreateMemoryBuffer(aBytes, &aBuf))) {
-                            BYTE* dst = nullptr;
-                            if (SUCCEEDED(aBuf->Lock(&dst, nullptr, nullptr))) {
-                                std::memcpy(dst, resampledBuf.data(), aBytes);
-                                aBuf->Unlock();
-                                aBuf->SetCurrentLength(aBytes);
-                            }
-                            if (SUCCEEDED(MFCreateSample(&aSample))) {
-                                aSample->AddBuffer(aBuf);
-                                LONGLONG aHns = (totalAudioFramesWritten * 10000000LL) / targetAudioRate;
-                                LONGLONG aDur = (static_cast<LONGLONG>(totalOut) * 10000000LL) / targetAudioRate;
-                                aSample->SetSampleTime(aHns);
-                                aSample->SetSampleDuration(aDur);
-                                if (SUCCEEDED(sinkWriter->WriteSample(audioStreamIndex, aSample))) {
-                                    totalAudioFramesWritten += static_cast<int64_t>(totalOut);
-                                }
-                                aSample->Release();
-                            }
-                            aBuf->Release();
-                        }
-                    }
+                    appendAudioFrames(audioChunk.data(), got);
                 }
             }
 
-            if (sinkWriter && sessionStarted) {
+            if (sinkWriter && sessionStarted && !writerFailed) {
                 std::error_code ec;
                 std::string pathCopy;
                 { std::lock_guard<std::mutex> lock(statsMutex); pathCopy = currentFilePath; }
                 if (!pathCopy.empty()) {
-                    const auto sz = std::filesystem::file_size(pathCopy, ec);
+                    const auto sz = std::filesystem::file_size(PlatformPaths::pathFromUtf8(pathCopy), ec);
                     if (!ec) fileBytes.store(static_cast<uint64_t>(sz), std::memory_order_relaxed);
                 }
             }
 
-            if (shouldExit) break;
+            if (shouldExit || writerFailed) break;
         }
 
+        // Drain any remaining buffered audio before finalizing
+        if (sessionStarted && !writerFailed && activeRecordAudio && audioEngine && sinkWriter) {
+            const size_t tail = audioEngine->consumeRecordingStereoPcm(audioChunk.data(), 16384);
+            if (tail > 0) {
+                appendAudioFrames(audioChunk.data(), tail);
+            }
+        }
+
+        HRESULT finalizeHr = S_OK;
         if (sinkWriter) {
-            if (sessionStarted) sinkWriter->Finalize();
+            if (sessionStarted && !writerFailed) {
+                finalizeHr = sinkWriter->Finalize();
+                if (FAILED(finalizeHr)) {
+                    writerFailed = true;
+                    failureMessage = formatHresultError("Failed to finalize MP4 recording", finalizeHr);
+                }
+            }
             sinkWriter->Release();
             sinkWriter = nullptr;
         }
-        if (mfStarted) {
-            MFShutdown();
-            mfStarted = false;
-        }
+
+        std::string finishedPath;
         {
             std::lock_guard<std::mutex> lock(statsMutex);
-            if (sessionStarted) lastCompletedPath = currentFilePath;
+            if (sessionStarted && !writerFailed && SUCCEEDED(finalizeHr)) {
+                lastCompletedPath = currentFilePath;
+                finishedPath = currentFilePath;
+                lastError.clear();
+            } else if (!failureMessage.empty()) {
+                lastError = failureMessage;
+            } else if (!sessionStarted) {
+                lastError = "No video frames captured";
+            }
             currentFilePath.clear();
         }
+        if (!finishedPath.empty()) {
+            std::error_code ec;
+            const auto sz = std::filesystem::file_size(PlatformPaths::pathFromUtf8(finishedPath), ec);
+            if (!ec) fileBytes.store(static_cast<uint64_t>(sz), std::memory_order_relaxed);
+        }
+
         sessionStarted = false;
-        CoUninitialize();
+        if (comInitialized) {
+            CoUninitialize();
+        }
         finalizing.store(false, std::memory_order_release);
     }
 };
@@ -538,9 +625,17 @@ void MediaRecorder::cleanup() {
         m_impl->queueCv.notify_all();
         m_impl->encoderThread.join();
     }
+    if (m_impl->mfStarted) {
+        MFShutdown();
+        m_impl->mfStarted = false;
+    }
     if (m_impl->audioEngine) {
         m_impl->audioEngine->setRecordingCaptureEnabled(false);
         m_impl->audioEngine = nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_impl->queueMutex);
+        m_impl->videoQueue.clear();
     }
     m_impl->cleanupGL();
 }
@@ -548,14 +643,18 @@ void MediaRecorder::cleanup() {
 bool MediaRecorder::start(const RecordingParams& params, int width, int height, AudioEngine& audioEngine) {
     if (!m_impl) return false;
     if (m_impl->recordingActive.load(std::memory_order_acquire) || m_impl->encoderThread.joinable()) return false;
-    if (!m_impl->glInitialized && !m_impl->initGL()) return false;
+    if (!m_impl->glInitialized && !m_impl->initGL()) {
+        std::lock_guard<std::mutex> lock(m_impl->statsMutex);
+        m_impl->lastError = "Failed to initialize OpenGL recording buffers";
+        return false;
+    }
 
     const int recW = std::max(64, width & ~1);
     const int recH = std::max(64, height & ~1);
     const int targetFps = targetFpsForMode(params.fpsMode);
     const int bitrate = bitrateForQuality(params.qualityMode);
 
-    std::string outDir = params.outputDir.empty() ? PlatformPaths::defaultRecordingsDir().string() : params.outputDir;
+    std::string outDir = params.outputDir.empty() ? PlatformPaths::pathToUtf8(PlatformPaths::defaultRecordingsDir()) : params.outputDir;
     std::string pathErr;
     std::string outPath = MediaRecorderCommon::buildUniqueOutputPath(outDir, params.filePrefix, pathErr);
     if (outPath.empty()) {
@@ -564,8 +663,27 @@ bool MediaRecorder::start(const RecordingParams& params, int width, int height, 
         return false;
     }
 
-    if (FAILED(MFStartup(MF_VERSION))) return false;
-    m_impl->mfStarted = true;
+    auto failStart = [&](const std::string& msg) {
+        if (m_impl->sinkWriter) {
+            m_impl->sinkWriter->Release();
+            m_impl->sinkWriter = nullptr;
+        }
+        if (m_impl->mfStarted) {
+            MFShutdown();
+            m_impl->mfStarted = false;
+        }
+        std::lock_guard<std::mutex> lock(m_impl->statsMutex);
+        m_impl->lastError = msg;
+        return false;
+    };
+
+    if (!m_impl->mfStarted) {
+        const HRESULT mfHr = MFStartup(MF_VERSION);
+        if (FAILED(mfHr)) {
+            return failStart(formatHresultError("MFStartup failed", mfHr));
+        }
+        m_impl->mfStarted = true;
+    }
 
     IMFAttributes* attrs = nullptr;
     MFCreateAttributes(&attrs, 1);
@@ -575,13 +693,12 @@ bool MediaRecorder::start(const RecordingParams& params, int width, int height, 
     HRESULT hr = MFCreateSinkWriterFromURL(wPath.c_str(), nullptr, attrs, &m_impl->sinkWriter);
     if (attrs) attrs->Release();
     if (FAILED(hr) || !m_impl->sinkWriter) {
-        MFShutdown();
-        m_impl->mfStarted = false;
-        return false;
+        return failStart(formatHresultError("Failed to create MP4 sink writer", hr));
     }
 
     IMFMediaType* vOut = nullptr;
-    MFCreateMediaType(&vOut);
+    hr = MFCreateMediaType(&vOut);
+    if (FAILED(hr) || !vOut) return failStart(formatHresultError("Failed to create video output type", hr));
     vOut->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
     vOut->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
     vOut->SetUINT32(MF_MT_AVG_BITRATE, static_cast<UINT32>(bitrate));
@@ -589,11 +706,13 @@ bool MediaRecorder::start(const RecordingParams& params, int width, int height, 
     MFSetAttributeSize(vOut, MF_MT_FRAME_SIZE, static_cast<UINT32>(recW), static_cast<UINT32>(recH));
     MFSetAttributeRatio(vOut, MF_MT_FRAME_RATE, static_cast<UINT32>(targetFps), 1);
     MFSetAttributeRatio(vOut, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
-    m_impl->sinkWriter->AddStream(vOut, &m_impl->videoStreamIndex);
+    hr = m_impl->sinkWriter->AddStream(vOut, &m_impl->videoStreamIndex);
     vOut->Release();
+    if (FAILED(hr)) return failStart(formatHresultError("Failed to add H.264 video stream", hr));
 
     IMFMediaType* vIn = nullptr;
-    MFCreateMediaType(&vIn);
+    hr = MFCreateMediaType(&vIn);
+    if (FAILED(hr) || !vIn) return failStart(formatHresultError("Failed to create video input type", hr));
     vIn->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
     vIn->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
     vIn->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
@@ -601,36 +720,54 @@ bool MediaRecorder::start(const RecordingParams& params, int width, int height, 
     MFSetAttributeRatio(vIn, MF_MT_FRAME_RATE, static_cast<UINT32>(targetFps), 1);
     MFSetAttributeRatio(vIn, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
     vIn->SetUINT32(MF_MT_DEFAULT_STRIDE, static_cast<UINT32>(recW * 4));
-    m_impl->sinkWriter->SetInputMediaType(m_impl->videoStreamIndex, vIn, nullptr);
+    hr = m_impl->sinkWriter->SetInputMediaType(m_impl->videoStreamIndex, vIn, nullptr);
     vIn->Release();
+    if (FAILED(hr)) return failStart(formatHresultError("Failed to set RGB32 video input type", hr));
 
     const double inSR = audioEngine.getSampleRate();
     const int targetSR = MediaRecorderCommon::chooseAacSampleRate(inSR);
     bool audioReady = false;
     if (params.recordAudio) {
         IMFMediaType* aOut = nullptr;
-        MFCreateMediaType(&aOut);
+        hr = MFCreateMediaType(&aOut);
+        if (FAILED(hr) || !aOut) return failStart(formatHresultError("Failed to create audio output type", hr));
         aOut->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
         aOut->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
         aOut->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
         aOut->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, static_cast<UINT32>(targetSR));
         aOut->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 2);
         aOut->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 32000);
-        if (SUCCEEDED(m_impl->sinkWriter->AddStream(aOut, &m_impl->audioStreamIndex))) {
-            IMFMediaType* aIn = nullptr;
-            MFCreateMediaType(&aIn);
-            aIn->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
-            aIn->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_Float);
-            aIn->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 32);
-            aIn->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, static_cast<UINT32>(targetSR));
-            aIn->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 2);
-            aIn->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, 8);
-            aIn->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, static_cast<UINT32>(targetSR * 8));
-            audioReady = SUCCEEDED(m_impl->sinkWriter->SetInputMediaType(m_impl->audioStreamIndex, aIn, nullptr));
-            aIn->Release();
-        }
+        hr = m_impl->sinkWriter->AddStream(aOut, &m_impl->audioStreamIndex);
         aOut->Release();
+        if (FAILED(hr)) return failStart(formatHresultError("Failed to add AAC audio stream", hr));
+
+        IMFMediaType* aIn = nullptr;
+        hr = MFCreateMediaType(&aIn);
+        if (FAILED(hr) || !aIn) return failStart(formatHresultError("Failed to create audio input type", hr));
+        aIn->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+        aIn->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
+        aIn->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+        aIn->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, static_cast<UINT32>(targetSR));
+        aIn->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 2);
+        aIn->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, 4);
+        aIn->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, static_cast<UINT32>(targetSR * 4));
+        hr = m_impl->sinkWriter->SetInputMediaType(m_impl->audioStreamIndex, aIn, nullptr);
+        aIn->Release();
+        if (FAILED(hr)) return failStart(formatHresultError("Failed to set 16-bit PCM audio input type", hr));
+        audioReady = true;
     }
+
+    {
+        std::lock_guard<std::mutex> lock(m_impl->queueMutex);
+        m_impl->videoQueue.clear();
+    }
+    m_impl->slotValid[0] = false;
+    m_impl->slotValid[1] = false;
+    m_impl->slotCaptureSec[0] = 0.0;
+    m_impl->slotCaptureSec[1] = 0.0;
+    m_impl->writeIdx = 0;
+    m_impl->hasNextCaptureDue = false;
+    m_impl->nextCaptureDueSec = 0.0;
 
     m_impl->activeW = recW;
     m_impl->activeH = recH;
@@ -641,6 +778,7 @@ bool MediaRecorder::start(const RecordingParams& params, int width, int height, 
     m_impl->resamplePhase = 0.0;
     m_impl->totalAudioFramesWritten = 0;
     m_impl->sessionStarted = false;
+    m_impl->prevVideoHns = -1;
     m_impl->audioEngine = &audioEngine;
     m_impl->startSteadySec = Impl::steadyNowSec();
     m_impl->stopRequested.store(false, std::memory_order_relaxed);
@@ -665,7 +803,18 @@ bool MediaRecorder::stop(AudioEngine& audioEngine) {
     m_impl->stopRequested.store(true, std::memory_order_release);
     m_impl->queueCv.notify_all();
     if (m_impl->encoderThread.joinable()) m_impl->encoderThread.join();
+    if (m_impl->mfStarted) {
+        MFShutdown();
+        m_impl->mfStarted = false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_impl->queueMutex);
+        m_impl->videoQueue.clear();
+    }
     m_impl->audioEngine = nullptr;
+    m_impl->slotValid[0] = false;
+    m_impl->slotValid[1] = false;
+    m_impl->hasNextCaptureDue = false;
     return true;
 }
 
@@ -707,10 +856,32 @@ void MediaRecorder::endOffscreenRenderAndCapture(GLuint targetDrawFbo, int targe
     if (!m_impl) return;
     m_impl->captureFromRenderTexture(nowSteadySec);
     if (blitToTarget && targetW > 0 && targetH > 0 && m_impl->renderFbo) {
+        int dstX0 = 0, dstY0 = 0, dstX1 = targetW, dstY1 = targetH;
+        if (m_impl->renderW != targetW || m_impl->renderH != targetH) {
+            const float scale = std::min(static_cast<float>(targetW) / static_cast<float>(m_impl->renderW),
+                                         static_cast<float>(targetH) / static_cast<float>(m_impl->renderH));
+            const int fitW = std::max(1, static_cast<int>(std::lround(m_impl->renderW * scale)));
+            const int fitH = std::max(1, static_cast<int>(std::lround(m_impl->renderH * scale)));
+            dstX0 = (targetW - fitW) / 2;
+            dstY0 = (targetH - fitH) / 2;
+            dstX1 = dstX0 + fitW;
+            dstY1 = dstY0 + fitH;
+
+            const GLboolean prevScissor = glIsEnabled(GL_SCISSOR_TEST);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, targetDrawFbo);
+            glViewport(0, 0, targetW, targetH);
+            glDisable(GL_SCISSOR_TEST);
+            glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            if (prevScissor) glEnable(GL_SCISSOR_TEST);
+        }
+
         glBindFramebuffer(GL_READ_FRAMEBUFFER, m_impl->renderFbo);
         glReadBuffer(GL_COLOR_ATTACHMENT0);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, targetDrawFbo);
-        glBlitFramebuffer(0, 0, m_impl->renderW, m_impl->renderH, 0, 0, targetW, targetH, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        glBlitFramebuffer(0, 0, m_impl->renderW, m_impl->renderH,
+                          dstX0, dstY0, dstX1, dstY1,
+                          GL_COLOR_BUFFER_BIT, GL_LINEAR);
     }
     glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(m_impl->offPrevReadFbo));
     glReadBuffer(static_cast<GLenum>(m_impl->offPrevReadBuf));

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "MediaRecorder.h"
+#include "PlatformPaths.h"
 
 #include <algorithm>
 #include <array>
@@ -113,7 +114,7 @@ inline std::string buildUniqueOutputPath(const std::string& directory,
                                          std::string& outError) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    fs::path dirPath(directory);
+    fs::path dirPath = PlatformPaths::pathFromUtf8(directory);
     fs::create_directories(dirPath, ec);
     if (ec) {
         outError = "Failed to create output folder: " + ec.message();
@@ -133,11 +134,11 @@ inline std::string buildUniqueOutputPath(const std::string& directory,
                   localTm.tm_year + 1900, localTm.tm_mon + 1, localTm.tm_mday,
                   localTm.tm_hour, localTm.tm_min, localTm.tm_sec);
 
-    fs::path candidate = dirPath / (cleanPrefix + "_" + timeBuf + ".mp4");
+    fs::path candidate = dirPath / PlatformPaths::pathFromUtf8(cleanPrefix + "_" + timeBuf + ".mp4");
     for (int suffix = 2; fs::exists(candidate, ec) && suffix < 1000; ++suffix) {
-        candidate = dirPath / (cleanPrefix + "_" + timeBuf + "_" + std::to_string(suffix) + ".mp4");
+        candidate = dirPath / PlatformPaths::pathFromUtf8(cleanPrefix + "_" + timeBuf + "_" + std::to_string(suffix) + ".mp4");
     }
-    return candidate.string();
+    return PlatformPaths::pathToUtf8(candidate);
 }
 
 inline int chooseAacSampleRate(double inputSampleRate) {

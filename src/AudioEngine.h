@@ -66,7 +66,7 @@ public:
             return toWrite;
         }
 
-        size_t consumeStereo(float* outInterleavedStereo, size_t maxFrames) {
+        size_t consumeStereo(float* outInterleavedStereo, size_t maxFrames, bool dropOldest = true) {
             if (!outInterleavedStereo || maxFrames == 0) return 0;
             const size_t wp = writePos.load(std::memory_order_acquire);
             size_t rp = readPos.load(std::memory_order_relaxed);
@@ -74,7 +74,9 @@ public:
 
             size_t avail = wp - rp;
             if (avail > maxFrames) {
-                rp = wp - maxFrames;
+                if (dropOldest) {
+                    rp = wp - maxFrames;
+                }
                 avail = maxFrames;
             }
 
@@ -217,11 +219,15 @@ private:
     double m_sampleRate = 48000.0;
     unsigned long m_bufferSize = 512;
 
-    double m_savedOnsetThreshold = 0.1;
-    double m_savedOnsetThresholdMin = 5.0;
-    double m_savedNoiseCancellation = -74.0;
-    double m_savedMinTempo = 50.0;
-    double m_savedMaxTempo = 200.0;
+    std::atomic<double> m_savedOnsetThreshold{0.1};
+    std::atomic<double> m_savedOnsetThresholdMin{5.0};
+    std::atomic<double> m_savedNoiseCancellation{-74.0};
+    std::atomic<double> m_savedMinTempo{50.0};
+    std::atomic<double> m_savedMaxTempo{200.0};
+    std::atomic<bool> m_bttParamsDirty{false};
+
+    // Pre-allocated audio-thread mono downmix buffer
+    std::vector<float> m_monoBuffer;
 
     // Pre-processing filter
     BiquadFilter m_filter;

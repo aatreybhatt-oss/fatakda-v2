@@ -61,11 +61,12 @@ void AudioEngine::reinitBTT(double sampleRate) {
                               : BTT_ONSET_AND_TEMPO_AND_BEAT_TRACKING);
 
     // Re-apply saved tuning parameters
-    btt_set_onset_threshold(m_btt, m_savedOnsetThreshold);
-    btt_set_onset_threshold_min(m_btt, m_savedOnsetThresholdMin);
-    btt_set_noise_cancellation_threshold(m_btt, m_savedNoiseCancellation);
-    btt_set_min_tempo(m_btt, m_savedMinTempo);
-    btt_set_max_tempo(m_btt, m_savedMaxTempo);
+    btt_set_onset_threshold(m_btt, m_savedOnsetThreshold.load(std::memory_order_relaxed));
+    btt_set_onset_threshold_min(m_btt, m_savedOnsetThresholdMin.load(std::memory_order_relaxed));
+    btt_set_noise_cancellation_threshold(m_btt, m_savedNoiseCancellation.load(std::memory_order_relaxed));
+    btt_set_min_tempo(m_btt, m_savedMinTempo.load(std::memory_order_relaxed));
+    btt_set_max_tempo(m_btt, m_savedMaxTempo.load(std::memory_order_relaxed));
+    m_bttParamsDirty.store(false, std::memory_order_relaxed);
 }
 
 void AudioEngine::cleanup() {
@@ -200,6 +201,12 @@ bool AudioEngine::startStream(int deviceIndex, double sampleRate, unsigned long 
         m_sampleRate = info->defaultSampleRate;
     }
 
+    // Pre-allocate audio-thread mono buffer before starting the stream to avoid callback heap allocations
+    const size_t minMonoCapacity = std::max<size_t>(static_cast<size_t>(m_bufferSize) * 4u, 8192u);
+    if (m_monoBuffer.size() < minMonoCapacity) {
+        m_monoBuffer.resize(minMonoCapacity, 0.0f);
+    }
+
     // Reinitialize BTT for the chosen sample rate
     reinitBTT(m_sampleRate);
 
@@ -285,59 +292,62 @@ void AudioEngine::drainRecordingAudio() {
 }
 
 size_t AudioEngine::consumeRecordingStereoPcm(float* outInterleavedStereo, size_t maxFrames) {
-    return m_recPcmRing.consumeStereo(outInterleavedStereo, maxFrames);
+    return m_recPcmRing.consumeStereo(outInterleavedStereo, maxFrames, /*dropOldest=*/false);
 }
 
 void AudioEngine::setOnsetThreshold(double numStdDevs) {
-    m_savedOnsetThreshold = numStdDevs;
-    if (m_btt) {
+    m_savedOnsetThreshold.store(numStdDevs, std::memory_order_relaxed);
+    if (isRunning()) {
+        m_bttParamsDirty.store(true, std::memory_order_release);
+    } else if (m_btt) {
         btt_set_onset_threshold(m_btt, numStdDevs);
     }
 }
 
 double AudioEngine::getOnsetThreshold() const {
-    return m_btt ? btt_get_onset_threshold(m_btt) : m_savedOnsetThreshold;
+    return m_savedOnsetThreshold.load(std::memory_order_relaxed);
 }
 
 void AudioEngine::setOnsetThresholdMin(double minVal) {
-    m_savedOnsetThresholdMin = minVal;
-    if (m_btt) {
+    m_savedOnsetThresholdMin.store(minVal, std::memory_order_relaxed);
+    if (isRunning()) {
+        m_bttParamsDirty.store(true, std::memory_order_release);
+    } else if (m_btt) {
         btt_set_onset_threshold_min(m_btt, minVal);
     }
 }
 
 double AudioEngine::getOnsetThresholdMin() const {
-    return m_btt ? btt_get_onset_threshold_min(m_btt) : m_savedOnsetThresholdMin;
+    return m_savedOnsetThresholdMin.load(std::memory_order_relaxed);
 }
 
 void AudioEngine::setNoiseCancellationThreshold(double dB) {
-    m_savedNoiseCancellation = dB;
-    if (m_btt) {
+    m_savedNoiseCancellation.store(dB, std::memory_order_relaxed);
+    if (isRunning()) {
+        m_bttParamsDirty.store(true, std::memory_order_release);
+    } else if (m_btt) {
         btt_set_noise_cancellation_threshold(m_btt, dB);
     }
 }
 
 double AudioEngine::getNoiseCancellationThreshold() const {
-    return m_btt ? btt_get_noise_cancellation_threshold(m_btt) : m_savedNoiseCancellation;
+    return m_savedNoiseCancellation.load(std::memory_order_relaxed);
 }
 
 void AudioEngine::setTempoRange(double minBpm, double maxBpm) {
-    m_savedMinTempo = minBpm;
-    m_savedMaxTempo = maxBpm;
-    if (m_btt) {
+    m_savedMinTempo.store(minBpm, std::memory_order_relaxed);
+    m_savedMaxTempo.store(maxBpm, std::memory_order_relaxed);
+    if (isRunning()) {
+        m_bttParamsDirty.store(true, std::memory_order_release);
+    } else if (m_btt) {
         btt_set_min_tempo(m_btt, minBpm);
         btt_set_max_tempo(m_btt, maxBpm);
     }
 }
 
 void AudioEngine::getTempoRange(double& minBpm, double& maxBpm) const {
-    if (m_btt) {
-        minBpm = btt_get_min_tempo(m_btt);
-        maxBpm = btt_get_max_tempo(m_btt);
-    } else {
-        minBpm = m_savedMinTempo;
-        maxBpm = m_savedMaxTempo;
-    }
+    minBpm = m_savedMinTempo.load(std::memory_order_relaxed);
+    maxBpm = m_savedMaxTempo.load(std::memory_order_relaxed);
 }
 
 void AudioEngine::setBeatTrackerBypassed(bool bypassed) {
@@ -466,8 +476,10 @@ void AudioEngine::processAudioBlock(const float* input, unsigned long frames, in
         m_rawRmsLevel.store(std::sqrt(rawSumSq / static_cast<float>(totalSamples)), std::memory_order_relaxed);
     }
 
-    static thread_local std::vector<float> monoBuffer;
-    monoBuffer.resize(frames);
+    if (m_monoBuffer.size() < static_cast<size_t>(frames)) {
+        m_monoBuffer.resize(static_cast<size_t>(frames));
+    }
+    float* monoData = m_monoBuffer.data();
 
     for (unsigned long i = 0; i < frames; ++i) {
         float sample = 0.0f;
@@ -475,7 +487,7 @@ void AudioEngine::processAudioBlock(const float* input, unsigned long frames, in
             sample += input[i * channels + ch];
         }
         sample /= static_cast<float>(channels);
-        monoBuffer[i] = sample;
+        monoData[i] = sample;
     }
 
     // Update filter parameters or clear delay state if re-enabled
@@ -493,14 +505,14 @@ void AudioEngine::processAudioBlock(const float* input, unsigned long frames, in
 
     // Apply pre-filter to isolate lower frequencies before detection
     if (m_filterEnabled.load(std::memory_order_relaxed)) {
-        m_filter.process(monoBuffer.data(), frames);
+        m_filter.process(monoData, frames);
     }
 
     // Calculate level metrics on the signal being analyzed
     float peak = 0.0f;
     float sumSquares = 0.0f;
     for (unsigned long i = 0; i < frames; ++i) {
-        float sample = monoBuffer[i];
+        float sample = monoData[i];
         float absVal = std::fabs(sample);
         if (absVal > peak) peak = absVal;
         sumSquares += sample * sample;
@@ -512,15 +524,28 @@ void AudioEngine::processAudioBlock(const float* input, unsigned long frames, in
     m_peakLevel.store(peak, std::memory_order_relaxed);
     m_rmsLevel.store(rms, std::memory_order_relaxed);
 
-    // Update waveform snapshot buffer
+    // Non-blocking waveform snapshot update so the real-time audio callback never stalls on UI contention
     {
-        std::lock_guard<std::mutex> lock(m_waveformMutex);
-        size_t toCopy = std::min(static_cast<size_t>(frames), WAVEFORM_SIZE);
-        if (toCopy < WAVEFORM_SIZE) {
-            std::copy(m_waveformBuffer.begin() + toCopy, m_waveformBuffer.end(), m_waveformBuffer.begin());
-            std::copy(monoBuffer.begin(), monoBuffer.begin() + toCopy, m_waveformBuffer.end() - toCopy);
-        } else {
-            std::copy(monoBuffer.begin(), monoBuffer.begin() + WAVEFORM_SIZE, m_waveformBuffer.begin());
+        std::unique_lock<std::mutex> lock(m_waveformMutex, std::try_to_lock);
+        if (lock.owns_lock()) {
+            size_t toCopy = std::min(static_cast<size_t>(frames), WAVEFORM_SIZE);
+            if (toCopy < WAVEFORM_SIZE) {
+                std::copy(m_waveformBuffer.begin() + toCopy, m_waveformBuffer.end(), m_waveformBuffer.begin());
+                std::copy(monoData, monoData + toCopy, m_waveformBuffer.end() - toCopy);
+            } else {
+                std::copy(monoData, monoData + WAVEFORM_SIZE, m_waveformBuffer.begin());
+            }
+        }
+    }
+
+    // Apply deferred BTT tuning parameter changes on the audio thread
+    if (m_bttParamsDirty.exchange(false, std::memory_order_acquire)) {
+        if (m_btt) {
+            btt_set_onset_threshold(m_btt, m_savedOnsetThreshold.load(std::memory_order_relaxed));
+            btt_set_onset_threshold_min(m_btt, m_savedOnsetThresholdMin.load(std::memory_order_relaxed));
+            btt_set_noise_cancellation_threshold(m_btt, m_savedNoiseCancellation.load(std::memory_order_relaxed));
+            btt_set_min_tempo(m_btt, m_savedMinTempo.load(std::memory_order_relaxed));
+            btt_set_max_tempo(m_btt, m_savedMaxTempo.load(std::memory_order_relaxed));
         }
     }
 
@@ -557,7 +582,7 @@ void AudioEngine::processAudioBlock(const float* input, unsigned long frames, in
     // Process through BTT beat and onset tracker (in BTT_ONSET_TRACKING when bypassed,
     // BTT only detects onsets and skips tempo/beat tracking).
     if (m_btt) {
-        btt_process(m_btt, monoBuffer.data(), static_cast<int>(frames));
+        btt_process(m_btt, monoData, static_cast<int>(frames));
 
         if (!m_beatTrackerBypassed.load(std::memory_order_relaxed)) {
             float rawBpm = static_cast<float>(btt_get_tempo_bpm(m_btt));

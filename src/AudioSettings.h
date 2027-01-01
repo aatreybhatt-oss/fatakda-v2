@@ -67,7 +67,7 @@ public:
         stripNewlines(s.recOutputDir);
         stripNewlines(s.recFilePrefix);
         if (s.recFilePrefix.empty()) s.recFilePrefix = "Fatakda";
-        if (s.recOutputDir.empty()) s.recOutputDir = PlatformPaths::defaultRecordingsDir().string();
+        if (s.recOutputDir.empty()) s.recOutputDir = PlatformPaths::pathToUtf8(PlatformPaths::defaultRecordingsDir());
 
         if (!std::isfinite(s.sampleRate) || s.sampleRate < 8000.0 || s.sampleRate > 384000.0) {
             s.sampleRate = 48000.0;
@@ -166,12 +166,12 @@ public:
     static bool writeToFile(const std::string& path, const GlobalAudioSettings& raw) {
         const GlobalAudioSettings s = clamped(raw);
         std::error_code ec;
-        std::filesystem::path fsPath(path);
+        std::filesystem::path fsPath = PlatformPaths::pathFromUtf8(path);
         if (fsPath.has_parent_path()) {
             std::filesystem::create_directories(fsPath.parent_path(), ec);
             if (ec) return false;
         }
-        std::ofstream out(path, std::ios::trunc);
+        std::ofstream out(fsPath, std::ios::trunc);
         if (!out.is_open()) return false;
 
         out << "# Fatakda v2 Global Audio Input & Onset Settings\n";
@@ -200,7 +200,7 @@ public:
     }
 
     static bool readFromFile(const std::string& path, GlobalAudioSettings& outSettings) {
-        std::ifstream in(path);
+        std::ifstream in(PlatformPaths::pathFromUtf8(path));
         if (!in.is_open()) return false;
 
         std::unordered_map<std::string, std::string> kv;

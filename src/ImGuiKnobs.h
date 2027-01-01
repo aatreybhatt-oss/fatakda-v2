@@ -74,9 +74,10 @@ inline bool handleKnobInteraction(ImGuiID id,
         s_dragId = 0;
     }
 
+    const bool resetMod = io.ConfigMacOSXBehaviors ? io.KeySuper : io.KeyCtrl;
     if (ImGui::IsItemHovered() &&
         (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) ||
-         (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && io.KeySuper))) {
+         (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && resetMod))) {
         float resetVal = std::clamp(defaultVal, minVal, maxVal);
         s_dragNorm = valueToNorm(resetVal, minVal, maxVal, opt.logarithmic);
         if (*value != resetVal) {
@@ -323,9 +324,10 @@ inline bool KnobInt(const char* label,
         s_intDragId = 0;
     }
 
+    const bool resetMod = io.ConfigMacOSXBehaviors ? io.KeySuper : io.KeyCtrl;
     if (hovered &&
         (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) ||
-         (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && io.KeySuper))) {
+         (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && resetMod))) {
         int resetVal = std::clamp(defaultVal, minVal, maxVal);
         s_intDragNorm = detail::valueToNorm(static_cast<float>(resetVal),
                                             static_cast<float>(minVal),

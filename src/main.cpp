@@ -642,7 +642,7 @@ int main(int argc, char** argv) {
         std::error_code ec;
         std::filesystem::create_directories(appSupport, ec);
         if (!ec) {
-            imguiIniPath = (appSupport / "imgui.ini").string();
+            imguiIniPath = PlatformPaths::pathToUtf8(appSupport / "imgui.ini");
             io.IniFilename = imguiIniPath.c_str();
         }
     }
@@ -3475,7 +3475,7 @@ int main(int argc, char** argv) {
                     ? 44100
                     : 48000;
                 const bool audioRunning = audioEngine.isRunning();
-                const std::string defaultDirStr = PlatformPaths::defaultRecordingsDir().string();
+                const std::string defaultDirStr = PlatformPaths::pathToUtf8(PlatformPaths::defaultRecordingsDir());
                 const std::string resolvedOutDir = recParams.outputDir.empty() ? defaultDirStr : recParams.outputDir;
                 const bool recLocked = recStats.isRecording || recStats.isFinalizing;
 
@@ -3645,7 +3645,11 @@ int main(int argc, char** argv) {
                         }
                         ImGui::EndDisabled();
                         if (hasCompleted && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+#ifdef _WIN32
+                            ImGui::SetTooltip("Show in Explorer: %s", recStats.lastCompletedPath.c_str());
+#else
                             ImGui::SetTooltip("Show in Finder: %s", recStats.lastCompletedPath.c_str());
+#endif
                         }
 
                         const char* recBadgeTxt = recStats.isFinalizing
@@ -3738,7 +3742,7 @@ int main(int argc, char** argv) {
                         // Status / File Path line
                         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 4.0f);
                         if (recStats.isRecording && !recStats.currentFilePath.empty()) {
-                            std::string fname = std::filesystem::path(recStats.currentFilePath).filename().string();
+                            std::string fname = PlatformPaths::pathToUtf8(PlatformPaths::pathFromUtf8(recStats.currentFilePath).filename());
                             ImGui::TextColored(FatakdaTheme::kTextPrimary, "Writing: %s", fname.c_str());
                             if (ImGui::IsItemHovered()) {
                                 ImGui::SetTooltip("%s", recStats.currentFilePath.c_str());
@@ -3746,7 +3750,7 @@ int main(int argc, char** argv) {
                         } else if (!recStats.lastError.empty()) {
                             ImGui::TextColored(FatakdaTheme::kCrimsonRed, "Error: %s", recStats.lastError.c_str());
                         } else if (!recStats.lastCompletedPath.empty()) {
-                            std::string fname = std::filesystem::path(recStats.lastCompletedPath).filename().string();
+                            std::string fname = PlatformPaths::pathToUtf8(PlatformPaths::pathFromUtf8(recStats.lastCompletedPath).filename());
                             ImGui::TextColored(FatakdaTheme::kEmeraldGreen, "Saved: %s", fname.c_str());
                             if (ImGui::IsItemHovered()) {
                                 ImGui::SetTooltip("%s", recStats.lastCompletedPath.c_str());
@@ -3851,7 +3855,7 @@ int main(int argc, char** argv) {
                                                "No active audio stream: select an input device in Controls tab.");
                         } else if (recParams.recordAudio) {
                             ImGui::TextColored(FatakdaTheme::kTextMuted,
-                                               "Encoder: AAC-LC Stereo @ %d Hz (192 kbps)", aacTargetSR);
+                                               "Encoder: AAC-LC Stereo @ %d Hz (256 kbps)", aacTargetSR);
                         }
                         ImGui::PopFont();
                     }
