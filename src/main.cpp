@@ -525,6 +525,51 @@ static void DrawAutoColorButton(const char* idTag,
     }
 }
 
+#ifdef _WIN32
+static constexpr const char* kFileViewerName = "Explorer";
+#else
+static constexpr const char* kFileViewerName = "Finder";
+#endif
+
+static void RefreshPresetsPreservingSelection(PresetManager& presetManager, int& selectedPresetIdx) {
+    const auto& curPresets = presetManager.getPresets();
+    std::string prevName = (selectedPresetIdx >= 0 &&
+                            selectedPresetIdx < static_cast<int>(curPresets.size()))
+        ? curPresets[static_cast<size_t>(selectedPresetIdx)].name
+        : "";
+    presetManager.refresh();
+    selectedPresetIdx = prevName.empty() ? -1 : presetManager.findPresetIndex(prevName);
+}
+
+static void RevealPresetInFileViewer(PresetManager& presetManager,
+                                     int& selectedPresetIdx,
+                                     int targetIdx,
+                                     std::string& presetStatusMsg,
+                                     double& presetStatusUntil,
+                                     double nowTime,
+                                     bool deferRefresh = false,
+                                     bool* outNeedsRefresh = nullptr) {
+    bool isFile = false;
+    bool needsRefresh = false;
+    const std::string targetPath = presetManager.resolveRevealPath(targetIdx, isFile, needsRefresh);
+    if (needsRefresh) {
+        if (deferRefresh) {
+            if (outNeedsRefresh) {
+                *outNeedsRefresh = true;
+            }
+        } else {
+            RefreshPresetsPreservingSelection(presetManager, selectedPresetIdx);
+        }
+    }
+    if (!targetPath.empty()) {
+        WindowMonitor::revealFileInFinder(targetPath);
+        if (!isFile && targetIdx >= 0) {
+            presetStatusMsg = "Preset file missing; opened presets folder";
+            presetStatusUntil = nowTime + 3.0;
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     (void)argc;
     (void)argv;
@@ -1464,6 +1509,37 @@ int main(int argc, char** argv) {
                 presetStatusUntil = nowTime + 3.0;
             }
 
+            ImGui::SameLine();
+            ImGui::SetCursorPosY(headerStartY + ctrlOffsetY);
+            {
+                char revealBtnLabel[32];
+                std::snprintf(revealBtnLabel, sizeof(revealBtnLabel), "%s##PresetReveal", kFileViewerName);
+#ifdef _WIN32
+                constexpr float kPresetRevealBtnW = 68.0f;
+#else
+                constexpr float kPresetRevealBtnW = 58.0f;
+#endif
+                if (FatakdaTheme::DrawColoredButton(revealBtnLabel, FatakdaTheme::kCobaltBlue, kPresetRevealBtnW, rowCtrlH)) {
+                    RevealPresetInFileViewer(presetManager,
+                                             selectedPresetIdx,
+                                             selectedPresetIdx,
+                                             presetStatusMsg,
+                                             presetStatusUntil,
+                                             nowTime);
+                }
+                if (ImGui::IsItemHovered()) {
+                    if (selectedPresetIdx >= 0 && selectedPresetIdx < static_cast<int>(presets.size())) {
+                        ImGui::SetTooltip("Show in %s: %s",
+                                          kFileViewerName,
+                                          presets[static_cast<size_t>(selectedPresetIdx)].path.c_str());
+                    } else {
+                        ImGui::SetTooltip("Open presets folder in %s: %s",
+                                          kFileViewerName,
+                                          presetManager.getDirectory().c_str());
+                    }
+                }
+            }
+
             if (recStats.isRecording) {
                 ImGui::SameLine(0.0f, 10.0f);
                 ImGui::SetCursorPosY(headerStartY + ctrlOffsetY + 2.0f);
@@ -1546,6 +1622,9 @@ int main(int argc, char** argv) {
                     ImGui::TextColored(FatakdaTheme::kCrimsonRed, "Enter a valid preset name.");
                 } else {
                     ImGui::TextDisabled("File: %s.preset", cleanPreview.c_str());
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("%s", presetManager.presetFilePathForName(cleanPreview).c_str());
+                    }
                 }
                 const auto& curSources = mediaLayer.getSourcePaths();
                 if (!curSources.empty()) {
@@ -3183,11 +3262,7 @@ int main(int argc, char** argv) {
                     ImGui::SetCursorPosX(rightTargetX);
                 }
                 if (FatakdaTheme::DrawColoredButton("Refresh##PlaylistLibRefresh", FatakdaTheme::kCobaltBlue, 66.0f, 21.0f)) {
-                    std::string prevSelName = (selectedPresetIdx >= 0 && selectedPresetIdx < static_cast<int>(allPresets.size()))
-                        ? allPresets[static_cast<size_t>(selectedPresetIdx)].name
-                        : "";
-                    presetManager.refresh();
-                    selectedPresetIdx = prevSelName.empty() ? -1 : presetManager.findPresetIndex(prevSelName);
+                    RefreshPresetsPreservingSelection(presetManager, selectedPresetIdx);
                 }
                 ImGui::SameLine(0.0f, 6.0f);
                 ImGui::BeginDisabled(allPresets.empty());
@@ -3209,6 +3284,7 @@ int main(int argc, char** argv) {
                                            "No saved presets yet. Save presets from the top bar first.");
                     } else {
                         int shownCount = 0;
+                        bool needsLibRefresh = false;
                         for (size_t i = 0; i < allPresets.size(); ++i) {
                             if (!ContainsCaseInsensitive(allPresets[i].name, playlistFilterBuf)) {
                                 continue;
@@ -3222,13 +3298,68 @@ int main(int argc, char** argv) {
                                 ImGui::SetTooltip("Add '%s' to playlist queue", allPresets[i].name.c_str());
                             }
                             ImGui::SameLine(0.0f, 8.0f);
-                            ImGui::AlignTextToFramePadding();
-                            if (selectedPresetIdx == static_cast<int>(i)) {
-                                ImGui::TextColored(FatakdaTheme::kEmeraldGreen, "%s", allPresets[i].name.c_str());
-                            } else {
-                                ImGui::TextColored(FatakdaTheme::kTextPrimary, "%s", allPresets[i].name.c_str());
+
+                            const float rowRemainingW = ImGui::GetContentRegionAvail().x;
+#ifdef _WIN32
+                            constexpr float kLibRevealBtnW = 64.0f;
+#else
+                            constexpr float kLibRevealBtnW = 54.0f;
+#endif
+                            const float nameW = std::max(40.0f, rowRemainingW - kLibRevealBtnW - 6.0f);
+                            const ImVec2 namePos = ImGui::GetCursorScreenPos();
+                            ImGui::InvisibleButton("##LibRowHit", ImVec2(nameW, 21.0f));
+                            if (ImGui::IsItemHovered()) {
+                                ImGui::SetTooltip("%s\nRight-click for options", allPresets[i].path.c_str());
+                            }
+                            bool revealRequested = false;
+                            if (ImGui::BeginPopupContextItem("##LibPresetCtx")) {
+                                if (ImGui::MenuItem("Add to Playlist Queue")) {
+                                    presetPlaylist.addItem(allPresets[i].name);
+                                }
+                                char ctxLabel[48];
+                                std::snprintf(ctxLabel, sizeof(ctxLabel), "Show in %s", kFileViewerName);
+                                if (ImGui::MenuItem(ctxLabel)) {
+                                    revealRequested = true;
+                                }
+                                ImGui::EndPopup();
+                            }
+                            const ImVec4 nameCol = (selectedPresetIdx == static_cast<int>(i))
+                                ? FatakdaTheme::kEmeraldGreen
+                                : FatakdaTheme::kTextPrimary;
+                            const float textY = namePos.y + std::max(0.0f, (21.0f - ImGui::GetTextLineHeight()) * 0.5f);
+                            const ImVec4 clipRect(namePos.x, namePos.y, namePos.x + nameW, namePos.y + 21.0f);
+                            ImGui::GetWindowDrawList()->AddText(ImGui::GetFont(),
+                                                                ImGui::GetFontSize(),
+                                                                ImVec2(namePos.x, textY),
+                                                                ImGui::GetColorU32(nameCol),
+                                                                allPresets[i].name.c_str(),
+                                                                nullptr,
+                                                                0.0f,
+                                                                &clipRect);
+
+                            ImGui::SameLine(0.0f, 6.0f);
+                            char rowRevealBtn[48];
+                            std::snprintf(rowRevealBtn, sizeof(rowRevealBtn), "%s###LibReveal", kFileViewerName);
+                            if (FatakdaTheme::DrawColoredButton(rowRevealBtn, FatakdaTheme::kCobaltBlue, kLibRevealBtnW, 21.0f)) {
+                                revealRequested = true;
+                            }
+                            if (ImGui::IsItemHovered()) {
+                                ImGui::SetTooltip("Show in %s: %s", kFileViewerName, allPresets[i].path.c_str());
+                            }
+                            if (revealRequested) {
+                                RevealPresetInFileViewer(presetManager,
+                                                         selectedPresetIdx,
+                                                         static_cast<int>(i),
+                                                         presetStatusMsg,
+                                                         presetStatusUntil,
+                                                         nowTime,
+                                                         true,
+                                                         &needsLibRefresh);
                             }
                             ImGui::PopID();
+                        }
+                        if (needsLibRefresh) {
+                            RefreshPresetsPreservingSelection(presetManager, selectedPresetIdx);
                         }
                         if (shownCount == 0) {
                             ImGui::TextColored(FatakdaTheme::kTextMuted, "No presets match '%s'", playlistFilterBuf);

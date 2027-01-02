@@ -72,6 +72,47 @@ public:
     const std::string& getDirectory() const { return m_dir; }
     const std::vector<PresetEntry>& getPresets() const { return m_presets; }
 
+    std::string presetFilePathForName(const std::string& cleanName) const {
+        if (cleanName.empty()) {
+            return {};
+        }
+        const std::filesystem::path dirPath = PlatformPaths::pathFromUtf8(m_dir);
+        return PlatformPaths::pathToUtf8(dirPath / PlatformPaths::pathFromUtf8(cleanName + ".preset"));
+    }
+
+    bool ensureDirectoryExists() const {
+        std::error_code ec;
+        const std::filesystem::path dirPath = PlatformPaths::pathFromUtf8(m_dir);
+        if (std::filesystem::exists(dirPath, ec)) {
+            return std::filesystem::is_directory(dirPath, ec) && !ec;
+        }
+        std::filesystem::create_directories(dirPath, ec);
+        return !ec && std::filesystem::is_directory(dirPath, ec);
+    }
+
+    std::string resolveRevealPath(int index, bool& outIsFile, bool& outNeedsRefresh) const {
+        outIsFile = false;
+        outNeedsRefresh = false;
+        auto toAbsUtf8 = [](const std::filesystem::path& p) -> std::string {
+            std::error_code ec;
+            std::filesystem::path absP = p.is_relative() ? std::filesystem::absolute(p, ec) : p;
+            return PlatformPaths::pathToUtf8(ec ? p : absP);
+        };
+
+        if (index >= 0 && index < static_cast<int>(m_presets.size())) {
+            std::error_code ec;
+            const std::filesystem::path filePath = PlatformPaths::pathFromUtf8(m_presets[static_cast<size_t>(index)].path);
+            if (std::filesystem::exists(filePath, ec) && std::filesystem::is_regular_file(filePath, ec)) {
+                outIsFile = true;
+                return toAbsUtf8(filePath);
+            }
+            outNeedsRefresh = true;
+        }
+
+        ensureDirectoryExists();
+        return toAbsUtf8(PlatformPaths::pathFromUtf8(m_dir));
+    }
+
     static std::string defaultPresetsDirectory() {
         return PlatformPaths::appSupportSubpath("presets", "presets");
     }
@@ -239,15 +280,12 @@ public:
             return false;
         }
 
-        std::error_code ec;
-        const std::filesystem::path dirPath = PlatformPaths::pathFromUtf8(m_dir);
-        std::filesystem::create_directories(dirPath, ec);
-        if (ec) {
+        if (!ensureDirectoryExists()) {
             return false;
         }
 
-        std::string filePath = PlatformPaths::pathToUtf8(dirPath / PlatformPaths::pathFromUtf8(cleanName + ".preset"));
-        if (!writeStateToFile(filePath, clamped(state))) {
+        std::string filePath = presetFilePathForName(cleanName);
+        if (filePath.empty() || !writeStateToFile(filePath, clamped(state))) {
             return false;
         }
 
